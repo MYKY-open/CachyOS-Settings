@@ -1,9 +1,6 @@
 # HDD
 ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", \
-    ATTR{queue/scheduler}="mq-deadline", \
-    ATTR{queue/iosched/fifo_batch}="32", \
-    ATTR{queue/iosched/write_expire}="15000", \
-    ATTR{queue/iosched/read_expire}="15000"
+    ATTR{queue/scheduler}="none"
 
 # SSD
 ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", \
