@@ -1,472 +1,1149 @@
 #!/bin/bash
 # =============================================================================
+# llm - A management script for llama.cpp and stable-diffusion.cpp
 # =============================================================================
 
 SCRIPT_PATH="$(readlink -f "$BASH_SOURCE")"
-LLAMA_DIR="$HOME/mykysw/llama.cpp"
-modelstorage="$HOME/mykysw/modelstorage"
-PROMPTS_DIR="$HOME/mykysw/prompts"
-PHYSICAL_CORES=$(nproc)
-BUILD_THREADS=$PHYSICAL_CORES
-DEFAULT_MODEL_ARGS="--jinja -nkvo -ctk bf16 -ctv bf16 -b 16000 --prio 3 -t $PHYSICAL_CORES $@"
-MODEL_LIST_FILE="$HOME/mykysw/.llm_models"
-PROMPT_LIST_FILE="$HOME/mykysw/.llm_prompts"
-SILLYTAVERN_DIR="$HOME/mykysw/sillytavern"
+
+# Main installation directory
+# To make the script portable (e.g. on a USB drive), change this path.
+# For example: BASE_DIR="$(dirname "$SCRIPT_PATH")/aistuff"
+BASE_DIR="$HOME/mykysw"
+
+# Base directories
+LLAMA_DIR="$BASE_DIR/llama.cpp"
+SD_DIR="$BASE_DIR/stable-diffusion.cpp"
+modelstorage="$BASE_DIR/modelstorage"
+sdmodelstorage="$BASE_DIR/sd_models"
+PROMPTS_DIR="$BASE_DIR/prompts"
+
+# UI Repositories
+SILLYTAVERN_DIR="$BASE_DIR/sillytavern"
 SILLYTAVERN_REPO="https://github.com/SillyTavern/SillyTavern.git"
-OOBABOOGA_DIR="$HOME/mykysw/text-generation-webui"
+OOBABOOGA_DIR="$BASE_DIR/text-generation-webui"
 OOBABOOGA_REPO="https://github.com/oobabooga/text-generation-webui.git"
-BUILDOPT=""
+ODYSSEUS_DIR="$BASE_DIR/odysseus"
+ODYSSEUS_REPO="https://github.com/pewdiepie-archdaemon/odysseus.git"
+HERMES_DIR="$BASE_DIR/hermes"
+HERMES_REPO="https://github.com/NousResearch/hermes-agent.git"
+PI_DIR="$BASE_DIR/pi"
+OPENCODE_DIR="$BASE_DIR/opencode"
+CODEHAMR_DIR="$BASE_DIR/codehamr"
+
+# System Resources
+if command -v lscpu &> /dev/null; then
+    PHYSICAL_CORES=$(lscpu -b -p=Core,Socket | grep -v '^#' | sort -u | wc -l)
+else
+    PHYSICAL_CORES=$(nproc 2>/dev/null || echo 4)
+fi
+BUILD_THREADS=$PHYSICAL_CORES
 export BLIS_NUM_THREADS=$PHYSICAL_CORES
-export GOMP_CPU_AFFINITY="0 1 2 3 4 5 6 7 8 9 10 11 12"
 export OMP_NUM_THREADS=$PHYSICAL_CORES
+
+# Configuration
 EDITOR=kate
-CUSTOM_BLAS=
 SUDO=sudo
 USE_OPTIMIZED=true
+CMAKE_COMPILER_ARGS=()
+BUILDOPT=()
 
-if [ "$CUSTOM_BLAS" == "OpenBLAS" ]; then
-    export LD_LIBRARY_PATH="$HOME/mykysw/openblas/lib"
-    export OPENBLAS_HOME="$HOME/mykysw/openblas"
-    export BLAS_openblas_LIBRARY="$OPENBLAS_HOME/lib/libopenblas.so"
-    export BLAS_LIBRARIES="$OPENBLAS_HOME/lib/libopenblas.so"
-    export BLAS_INCLUDE_DIRS="$HOME/mykysw/include"
-fi
+FORCE_RESET=0
+for arg in "$@"; do
+    if [[ "$arg" == "-f" || "$arg" == "--force" ]]; then
+        FORCE_RESET=1
+    fi
+done
+
+# Optimized defaults
+# Default LLM sampling parameters (llama-server syntax: --temp, --top-k, --top-p, --min-p, --presence-penalty)
+LLM_DEFAULTS="--temp 0.6 --top-p 0.95 --top-k 20 --min-p 0 --presence-penalty 0"
+
+# Server-mode extra flags (applied on top of defaults for server modes)
+SERVER_ARGS="--cache-prompt --slot-save-path $BASE_DIR/cache"
+
+DEFAULT_MODEL_ARGS="--poll 100 -sm row --no-warmup -fa on -ctk q8_0 -ctv q4_0 -t $PHYSICAL_CORES -tb $PHYSICAL_CORES --cpu-strict 1 --prio 2 --prio-batch 2 -ub 1024 $LLM_DEFAULTS $@"
+DEFAULT_SD_ARGS="-t $PHYSICAL_CORES --fa --mmap --cache-mode cache-dit --cache-option threshold=0.1,warmup=5 $@"
+
+# Lists / Config Directory
+CONFIG_DIR="$BASE_DIR/config"
+mkdir -p "$CONFIG_DIR"
+MODEL_LIST_FILE="$CONFIG_DIR/llm_models.txt"
+SD_MODEL_LIST_FILE="$CONFIG_DIR/sd_models.txt"
+PROMPT_LIST_FILE="$CONFIG_DIR/llm_prompts.txt"
+DEFAULT_TARGET_FILE="$CONFIG_DIR/default_target.txt"
+
+# Migrate old lists if they exist
+[ -f "$BASE_DIR/.llm_models" ] && mv "$BASE_DIR/.llm_models" "$MODEL_LIST_FILE"
+[ -f "$BASE_DIR/.sd_models" ] && mv "$BASE_DIR/.sd_models" "$SD_MODEL_LIST_FILE"
+[ -f "$BASE_DIR/.llm_prompts" ] && mv "$BASE_DIR/.llm_prompts" "$PROMPT_LIST_FILE"
+
+export FZF_DEFAULT_OPTS="--color=dark,bg+:-1,fg:gray,fg+:white,prompt:blue,pointer:red,marker:yellow"
+
+# Auto-Offload VRAM Limit (in Megabytes). Set to 0 to disable.
+MAX_VRAM_MB="0"
+
+# Base compiler flags
+BASE_CFLAGS="-march=native -O3 -ffast-math -fno-finite-math-only"
+LLAMA_CFLAGS=""
+
+# =============================================================================
+# Helper Functions
+# =============================================================================
+
+run_cmake() {
+    if ! cmake "$@"; then
+        echo -e "\n[CMake] Configuration failed! This often happens if the project directory was moved."
+        echo "[CMake] Cleaning CMake cache and retrying..."
+        rm -rf build/CMakeCache.txt build/CMakeFiles
+        cmake "$@"
+    fi
+}
+
+fzf_with_usage() {
+    local menu_id="$1"
+    shift
+    local usage_file="$CONFIG_DIR/usage_${menu_id}.txt"
+    
+    local tmp_input=$(mktemp)
+    cat > "$tmp_input"
+    
+    local selected=$(
+        if [ -f "$usage_file" ]; then
+            awk -F'\t' '
+                NR==FNR { usage[$2] = $1; next }
+                {
+                    key = $0
+                    sub(/^[ \t]*[0-9]+\)[ \t]+/, "", key)
+                    count = (key in usage) ? usage[key] : 0
+                    print count "\t" FNR "\t" $0
+                }
+            ' "$usage_file" "$tmp_input" | sort -k1,1nr -k2,2n | cut -f3-
+        else
+            cat "$tmp_input"
+        fi | fzf "$@"
+    )
+    
+    rm -f "$tmp_input"
+    
+    if [ -n "$selected" ]; then
+        local key="$selected"
+        key=$(echo "$key" | sed -E 's/^[ \t]*[0-9]+\)[ \t]+//')
+        
+        export KEY="$key"
+        if [ -f "$usage_file" ]; then
+            awk -F'\t' '
+                BEGIN { k = ENVIRON["KEY"] }
+                $2 == k { print ($1 + 1) "\t" $2; found=1; next }
+                { print $0 }
+                END { if (!found) print "1\t" k }
+            ' "$usage_file" > "${usage_file}.tmp" && mv "${usage_file}.tmp" "$usage_file"
+        else
+            echo -e "1\t$key" > "$usage_file"
+        fi
+        echo "$selected"
+    fi
+}
 
 print_help() {
-    cat <<EOF
-Usage: llm [OPTION]
+    local c_reset="\033[0m"
+    local c_bold="\033[1m"
+    local c_cyan="\033[36m"
+    local c_green="\033[32m"
+    local c_yellow="\033[33m"
+    local c_magenta="\033[35m"
 
-Options:
-  -i, --install         Clone, build, and install llama.cpp(with cpu backend only) and install this script as "llm".
-  -u, --upgrade         Upgrade llama.cpp and, if installed, upgrade SillyTavern.
-  -e, --edit            Edit this script using $EDITOR.(You may set different editor inside script)
-  -s, --scan            Scan the current directory for .gguf models and add them to the saved list.
-  -d, --delete          Delete a model entry from the saved list.
-  -r, --run-silly       Launch SillyTavern directly without Llamacpp.
-  -o, --run-ooba        Launch text-generation-webui.
-  -h, --help            Display this help message.
-  -Re, --reset           Resets llamacpp build folder, forcing full recompilation(in case of problems)
-  -B, --blis            Installs, Compiles and sets up Blis(after this, enable blas and -DGGML_BLAS_VENDOR=FLAME in config)
-  -c, --compile         Only compiles Llamacpp(use this if you change config)
-  -C, --configure       Runs cmake-gui for configuration(you may enable additional backends here, such as vulkan, hip or cuda)
-  -m, --modellistbedit  Opens llm list and allows you do manually add models or edit their settings.
-  -ps, --scan-prompts   Scan the current directory for .txt prompt files and add them to the saved list.
-  -pd, --delete-prompt  Delete a prompt entry from the saved list.
-  -pe, --edit-prompts   Edit the prompt list file.
-  -is                   Updates or Installs script.
-
-For first run start with -i, which will install this script Llamacpp and let you use it on cpu backend
-For additional backends run llm -C, after you made changes click configure, then exit and run llm -c.
-Sillytavern installs only after you attempt to run it.
-If you wish to update, just run llm -u, which will automaticall update Llama.cpp and Sillytavern retaining your settings.
-You may pass additional arguments after script like so: "llm -ngl 20" for example for offloading 20 layers to secondary backend.
-
-Running without any option:
-  Reads the saved model list from:
-      $MODEL_LIST_FILE
-  and presents a menu of models (with custom settings if defined).
-  Then prompts to choose a mode:
-    1) CLI mode (using llama-cli)
-    2) Server mode (using llama-server)
-    3) SillyTavern mode (launches llama-server with the model and starts SillyTavern)
-EOF
-}
-
-install_llama() {
-    echo "Installing llama.cpp..."
-    if [ ! -d "$LLAMA_DIR" ]; then
-        git clone https://github.com/ggerganov/llama.cpp.git "$LLAMA_DIR"
+    local current_target="all (Menu)"
+    if [ -f "$DEFAULT_TARGET_FILE" ]; then
+        current_target=$(cat "$DEFAULT_TARGET_FILE")
     fi
 
-    cd "$LLAMA_DIR" || exit
-    git pull
+    echo -e "
+${c_bold}${c_cyan}Usage:${c_reset} llm ${c_yellow}[target]${c_reset} ${c_green}[OPTION]${c_reset}
 
-    cmake -B build "$BUILDOPT"
-    cmake --build build --config Release -j "$BUILD_THREADS"
-    $SUDO cp "$SCRIPT_PATH" /usr/local/bin/llm
+${c_bold}${c_magenta}Current Default Target:${c_reset} ${c_green}${current_target}${c_reset}
 
-    # Create prompts directory
-    mkdir -p "$PROMPTS_DIR"
+${c_bold}${c_cyan}Targets:${c_reset}
+  ${c_yellow}llama${c_reset}                 Apply command to LLM only or launch LLM.
+  ${c_yellow}sd${c_reset}                    Apply command to SD only or launch SD.
+  ${c_yellow}(none)${c_reset}                Apply command to both or show main menu.
 
-    echo "Installation complete. Run 'llm' to start using models."
+${c_bold}${c_cyan}Options:${c_reset}
+  ${c_green}-i, --install${c_reset}         Clone, build, and install.
+  ${c_green}-u, --upgrade${c_reset}         Upgrade components.
+  ${c_green}-e, --edit${c_reset}            Edit this script using $EDITOR.
+  ${c_green}-s, --scan${c_reset}            Scan for models in current directory.
+  ${c_green}-d, --delete${c_reset}          Delete a model entry from the saved list.
+  ${c_green}-r, --run-silly${c_reset}       Launch SillyTavern directly.
+  ${c_green}-oc, --run-opencode${c_reset}   Launch OpenCode directly.
+  ${c_green}-o, --run-ooba${c_reset}        Launch text-generation-webui.
+  ${c_green}-O, --run-odys            Launch Odysseus directly (standalone).
+  -ch, --run-codehamr       Launch Codehamr directly.
+  -he, --run-hermes         Launch Hermes directly.
+  -pi, --run-pi             Launch Pi coding agent directly.
+  -sd, --stable-diff        Run Stable Diffusion server.
+  -h, --help                Display this help message.
+  ${c_green}-f, --force${c_reset}           Forcefully discard local changes during update/install.
+  ${c_green}-t, --toggle${c_reset}          Toggle persistent default target (all, llama, sd).
+  ${c_green}-Re, --reset${c_reset}          Resets build folders for full recompilation.
+  ${c_green}-c, --compile${c_reset}         Only compiles native kernels.
+  ${c_green}-C, --configure${c_reset}       Runs ccmake for configuration.
+  ${c_green}-m, --modellistedit${c_reset}   Manually edit the model list.
+  ${c_green}-ps, --scan-prompts${c_reset}   Scan for .txt prompt files.
+  ${c_green}-pd, --delete-prompt${c_reset}  Delete a prompt entry.
+  ${c_green}-pe, --edit-prompts${c_reset}   Edit the prompt list file.
+  ${c_green}-is, --install-script${c_reset} Updates or Installs this script.
+
+${c_bold}${c_cyan}Examples:${c_reset}
+  llm ${c_yellow}llama${c_reset} ${c_green}-C${c_reset}          Configure only llama.cpp
+  llm ${c_yellow}sd${c_reset} ${c_green}-u${c_reset}             Upgrade only stable-diffusion.cpp
+  llm ${c_yellow}llama${c_reset}             Launch directly into LLM model list
+"
 }
 
-compile_llama() {
+cleanup() {
+    if [ -n "$llama_pid" ]; then
+        echo -e "\n[LLM] Cleaning up server (PID: $llama_pid)..."
+        kill -TERM -"$llama_pid" 2>/dev/null || kill "$llama_pid" 2>/dev/null || true
+        for i in {1..10}; do
+            if ! kill -0 "$llama_pid" 2>/dev/null; then break; fi
+            sleep 0.5
+        done
+        kill -9 "$llama_pid" 2>/dev/null || true
+    fi
+}
+
+trap cleanup EXIT SIGINT SIGTERM
+
+ensure_repo() {
+    local dir=$1
+    local repo=$2
+    if [ ! -d "$dir" ]; then
+        echo "Cloning $repo into $dir..."
+        git clone --depth 1 "$repo" "$dir"
+    fi
+}
+
+run_pinned() {
+    # Hard-pin the process to the first physical cores to prevent thread hopping
+    if command -v taskset &> /dev/null; then
+        local TASKSET_CMD=(taskset -c 0-$((PHYSICAL_CORES-1)))
+        exec "${TASKSET_CMD[@]}" "$@"
+    else
+        exec "$@"
+    fi
+}
+
+start_llama_server() {
+    local port=${1:-8080}
+    echo "Starting llama-server on port $port..."
+    
+    if [ ! -x "$LLAMA_DIR/build/bin/llama-server" ]; then
+        echo "Error: llama-server binary not found!"
+        echo "Please compile it first by running: llm -cl"
+        exit 1
+    fi
+    
+    local extra_args=()
+    [ -n "$selected_alias" ] && extra_args=("--alias" "$selected_alias")
+    run_pinned "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" "${extra_args[@]}" $final_args --port "$port" > llama-server.log 2>&1 &
+    llama_pid=$!
+    
+    echo -n "Waiting for server to be ready..."
+    for i in {1..60}; do
+        if curl -s "http://localhost:$port/health" | grep -q '{"status":"ok"}'; then
+            echo " Ready!"
+            break
+        fi
+        if ! kill -0 "$llama_pid" 2>/dev/null; then
+            echo -e "\nServer crashed! Check llama-server.log"
+            exit 1
+        fi
+        echo -n "."
+        sleep 1
+    done
+    
+    # Export common AI environment variables for downstream clients
+    export OPENAI_API_BASE_URL="http://localhost:$port/v1"
+    export OPENAI_API_BASE="http://localhost:$port/v1"
+    export OPENAI_API_KEY="dummy"
+    
+    local server_ctx=$(curl -s "http://localhost:$port/props" | grep -o '"n_ctx":[0-9]*' | cut -d':' -f2)
+    if [ -n "$server_ctx" ] && [ "$server_ctx" -gt 0 ]; then
+        export SELECTED_CTX="$server_ctx"
+    fi
+}
+
+# =============================================================================
+# Compiler & Build
+# =============================================================================
+
+setup_compiler() {
+    echo "[COMPILER] Using Clang..."
+    export CC=clang
+    export CXX=clang++
+    
+    OMP_FLAG="-fopenmp"
+    
+    CMAKE_COMPILER_ARGS=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Release)
+    
+    if command -v ccache &> /dev/null; then
+        echo "[COMPILER] ccache detected, enabling..."
+        CMAKE_COMPILER_ARGS+=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+    fi
+    
+    LLAMA_CFLAGS="$BASE_CFLAGS $OMP_FLAG"
+}
+
+install_llm_core() {
+    echo "Installing llama.cpp..."
+    ensure_repo "$LLAMA_DIR" "https://github.com/ggerganov/llama.cpp.git"
     cd "$LLAMA_DIR" || exit
-    cmake -B build "$BUILDOPT"
+    if [ "$FORCE_RESET" == "1" ]; then
+        git reset --hard HEAD
+        git clean -fd
+    fi
+    git pull
+    git submodule update --init --recursive --depth 1
+    setup_compiler
+    run_cmake -B build "${CMAKE_COMPILER_ARGS[@]}" -DCMAKE_C_FLAGS="$LLAMA_CFLAGS" -DCMAKE_CXX_FLAGS="$LLAMA_CFLAGS" "${BUILDOPT[@]}"
+    cmake --build build --config Release -j "$BUILD_THREADS"
+    mkdir -p "$PROMPTS_DIR"
+}
+
+install_sd_core() {
+    echo "Installing stable-diffusion.cpp..."
+    ensure_repo "$SD_DIR" "https://github.com/leejet/stable-diffusion.cpp.git"
+    cd "$SD_DIR" || exit
+    if [ "$FORCE_RESET" == "1" ]; then
+        git reset --hard HEAD
+        git clean -fd
+    fi
+    git pull
+    git submodule update --init --recursive --depth 1
+    setup_compiler
+    run_cmake -B build "${CMAKE_COMPILER_ARGS[@]}" -DGGML_NATIVE=ON -DCMAKE_C_FLAGS="$LLAMA_CFLAGS" -DCMAKE_CXX_FLAGS="$LLAMA_CFLAGS" "${BUILDOPT[@]}"
+    cmake --build build --config Release -j "$BUILD_THREADS"
+    mkdir -p "$sdmodelstorage"
+}
+
+install_all() {
+    install_llm_core
+    install_sd_core
+    install_script
+    echo "Installation complete."
+}
+
+install_codehamr() {
+    echo "Installing codehamr locally..."
+    mkdir -p "$CODEHAMR_DIR"
+    curl -sL "https://github.com/codehamr/codehamr/releases/latest/download/codehamr-linux-amd64" -o "$CODEHAMR_DIR/codehamr"
+    chmod +x "$CODEHAMR_DIR/codehamr"
+    echo "codehamr installed to $CODEHAMR_DIR/codehamr"
+}
+
+install_opencode() {
+    echo "Installing OpenCode locally..."
+    mkdir -p "$OPENCODE_DIR/bin"
+    curl -fsSL https://opencode.ai/install | INSTALL_DIR="$OPENCODE_DIR/bin" bash
+}
+
+compile_llm_core() {
+    echo "Compiling llama.cpp..."
+    cd "$LLAMA_DIR" || exit
+    git submodule update --init --recursive --depth 1
+    setup_compiler
+    run_cmake -B build "${CMAKE_COMPILER_ARGS[@]}" -DCMAKE_C_FLAGS="$LLAMA_CFLAGS" -DCMAKE_CXX_FLAGS="$LLAMA_CFLAGS" "${BUILDOPT[@]}"
     cmake --build build -j "$BUILD_THREADS"
+}
+
+compile_sd_core() {
+    echo "Compiling stable-diffusion.cpp..."
+    cd "$SD_DIR" || exit
+    git submodule update --init --recursive --depth 1
+    setup_compiler
+    run_cmake -B build "${CMAKE_COMPILER_ARGS[@]}" -DGGML_NATIVE=ON -DCMAKE_C_FLAGS="$LLAMA_CFLAGS" -DCMAKE_CXX_FLAGS="$LLAMA_CFLAGS" "${BUILDOPT[@]}"
+    cmake --build build -j "$BUILD_THREADS"
+}
+
+compile_all() {
+    compile_llm_core
+    compile_sd_core
     echo "Recompilation complete."
 }
 
-upgrade_llama() {
+upgrade_llm_core() {
     echo "Upgrading llama.cpp..."
     [ ! -d "$LLAMA_DIR" ] && { echo "llama.cpp not installed!"; exit 1; }
-
     cd "$LLAMA_DIR" || exit
+    if [ "$FORCE_RESET" == "1" ]; then
+        git reset --hard HEAD
+        git clean -fd
+    fi
     git pull
-    cmake --build build --config Release -j "$BUILD_THREADS"
-    echo "llama.cpp upgraded."
+    git submodule update --init --recursive --depth 1
+    compile_llm_core
+    
+    [ -d "$SILLYTAVERN_DIR" ] && (cd "$SILLYTAVERN_DIR" && git pull)
+    [ -d "$OOBABOOGA_DIR" ] && (cd "$OOBABOOGA_DIR" && git pull)
+    [ -d "$ODYSSEUS_DIR" ] && (cd "$ODYSSEUS_DIR" && git pull)
+    [ -x "$CODEHAMR_DIR/codehamr" ] && install_codehamr
+    [ -x "$OPENCODE_DIR/bin/opencode" ] && install_opencode
+    [ -d "$PI_DIR" ] && (cd "$PI_DIR" && npm update @earendil-works/pi-coding-agent)
+}
 
-    if [ -d "$SILLYTAVERN_DIR" ]; then
-        echo "Upgrading SillyTavern..."
-        cd "$SILLYTAVERN_DIR" || exit
-        git pull
-        echo "SillyTavern upgraded."
+upgrade_sd_core() {
+    echo "Upgrading stable-diffusion.cpp..."
+    [ ! -d "$SD_DIR" ] && { echo "stable-diffusion.cpp not installed!"; exit 1; }
+    cd "$SD_DIR" || exit
+    if [ "$FORCE_RESET" == "1" ]; then
+        git reset --hard HEAD
+        git clean -fd
+    fi
+    git pull
+    git submodule update --init --recursive --depth 1
+    compile_sd_core
+}
+
+upgrade_all() {
+    upgrade_llm_core
+    upgrade_sd_core
+}
+
+configure_llm() {
+    echo "Preparing llama.cpp for configuration..."
+    ensure_repo "$LLAMA_DIR" "https://github.com/ggerganov/llama.cpp.git"
+    cd "$LLAMA_DIR" || exit
+    git submodule update --init --recursive --depth 1
+    setup_compiler
+    if [ ! -f "build/CMakeCache.txt" ]; then
+        run_cmake -B build "${CMAKE_COMPILER_ARGS[@]}" -DCMAKE_C_FLAGS="$LLAMA_CFLAGS" -DCMAKE_CXX_FLAGS="$LLAMA_CFLAGS" "${BUILDOPT[@]}"
+    fi
+    ccmake build
+}
+
+configure_sd() {
+    echo "Preparing stable-diffusion.cpp for configuration..."
+    ensure_repo "$SD_DIR" "https://github.com/leejet/stable-diffusion.cpp.git"
+    cd "$SD_DIR" || exit
+    git submodule update --init --recursive --depth 1
+    setup_compiler
+    if [ ! -f "build/CMakeCache.txt" ]; then
+        run_cmake -B build "${CMAKE_COMPILER_ARGS[@]}" -DGGML_NATIVE=ON -DCMAKE_C_FLAGS="$LLAMA_CFLAGS" -DCMAKE_CXX_FLAGS="$LLAMA_CFLAGS" "${BUILDOPT[@]}"
+    fi
+    ccmake build
+}
+
+reset_llm() {
+    echo "Resetting LLM build directory..."
+    rm -rf "$LLAMA_DIR/build"
+}
+
+reset_sd() {
+    echo "Resetting SD build directory..."
+    rm -rf "$SD_DIR/build"
+}
+
+reset_all() {
+    reset_llm
+    reset_sd
+    echo "Full reset complete."
+}
+
+edit_script() { $EDITOR "$SCRIPT_PATH"; }
+
+toggle_target() {
+    local target=$1
+    if [ -z "$target" ]; then
+        local target_menu="1) all\n2) llama\n3) sd"
+        target=$(echo -e "$target_menu" | fzf_with_usage targets --prompt="Select Default Target > " | awk '{print $2}')
+        [ -z "$target" ] && return
     fi
     
-    if [ -d "$OOBABOOGA_DIR" ]; then
-        echo "Upgrading text-generation-webui..."
-        cd "$OOBABOOGA_DIR" || exit
-        git pull
-        echo "text-generation-webui upgraded."
+    if [[ "$target" =~ ^(llama|llm|l)$ ]]; then
+        target="llm"
+    elif [[ "$target" =~ ^(sd|s)$ ]]; then
+        target="sd"
+    elif [[ "$target" =~ ^(all|a)$ ]]; then
+        target="all"
+    else
+        echo "Invalid target: $target. Use 'llama', 'sd', or 'all'."
+        return 1
+    fi
+    
+    echo "$target" > "$DEFAULT_TARGET_FILE"
+    echo "Default target persistently set to: $target"
+}
+
+install_script() {
+    if [ -n "$TERMUX_VERSION" ]; then
+        cp "$SCRIPT_PATH" "$PREFIX/bin/llm"
+        chmod +x "$PREFIX/bin/llm"
+        echo "Script installed to $PREFIX/bin/llm"
+    else
+        $SUDO cp "$SCRIPT_PATH" /usr/local/bin/llm
+        chmod +x /usr/local/bin/llm
+        echo "Script installed to /usr/local/bin/llm"
     fi
 }
 
-configure() {
-
-    ccmake $LLAMA_DIR/build
-}
-
-reset_build() {
-    echo "Reset in progress"
-    cd "$LLAMA_DIR"
-    rm -fr build
-    echo "Reset complete, dont forget to run -i to install modified build, -u wont work."
-}
-
-edit_script() {
-    $EDITOR "$(readlink -f "$0")"
-}
-
-blis() {
-    cd /tmp
-    git clone https://github.com/flame/blis
-    cd blis
-    ./configure --enable-cblas -t openmp zen
-    # will install to /usr/local/ by default.
-    make -j
-    $SUDO make install
-}
-
-Openblas() {
-    cd /tmp
-    git clone https://github.com/OpenMathLib/OpenBLAS.git
-    cd OpenBLAS
-    make USE_OPENMP=1 BINARY=64 NO_CBLAS=0 NO_LAPACK=1 NO_LAPACKE=1 DYNAMIC_ARCH=0 NO_STATIC=0 INTERFACE64=1 COMMON_OPT="-flto -O3 -march=native" NUM_THREADS=$OMP_NUM_THREADS -j$BUILD_THREADS
-    make PREFIX="$HOME/mykysw/openblas" install
-}
+# =============================================================================
+# Model & Prompt Management
+# =============================================================================
 
 scan_models() {
     echo "Scanning $PWD for .gguf models..."
     shopt -s nullglob
-    local found=0
-
-    # Create models storage directory if it doesn't exist
     mkdir -p "$modelstorage"
-
     for file in *.gguf; do
-        found=1
-        echo -e "
-Found new model: $file"
-        read -rp "Add this model? [Y/n] " add_choice
-        add_choice="${add_choice:-Y}"
-        if [[ "$add_choice" =~ ^[Yy]$ ]]; then
+        [ ! -f "$file" ] && continue
+        echo -e "\nFound model: $file"
+        read -rp "Add this model? [Y/n] " choice
+        if [[ "${choice:-Y}" =~ ^[Yy]$ ]]; then
             default_alias="${file%.*}"
             read -rp "Enter alias [$default_alias]: " alias
             alias="${alias:-$default_alias}"
-            read -rp "Custom args (leave blank for default): " custom_args
+            read -rp "Custom args: " custom_args
+            
+            read -rp "Does this model have built-in MTP? [y/N] " mtp_builtin
+            if [[ "$mtp_builtin" =~ ^[Yy]$ ]]; then
+                custom_args="--spec-type draft-mtp $custom_args"
+            else
+                read -rp "Does this model use a dedicated MTP draft file? [y/N] " mtp_dedicated
+                if [[ "$mtp_dedicated" =~ ^[Yy]$ ]]; then
+                    read -e -p "Path to MTP draft file: " mtp_file
+                    if [ -n "$mtp_file" ] && [ -f "$mtp_file" ]; then
+                        read -rp "Action for MTP draft file: [M]ove to storage, [K]eep in place? [M/k] " mtp_action
+                        if [[ "${mtp_action:-M}" =~ ^[Mm]$ ]]; then
+                            mv "$mtp_file" "$modelstorage/"
+                            mtp_file="$modelstorage/$(basename "$mtp_file")"
+                            echo "Moved MTP draft file to storage."
+                        else
+                            mtp_file="$(readlink -f "$mtp_file")"
+                        fi
+                        custom_args="-md $mtp_file --spec-type draft-mtp $custom_args"
+                    else
+                        echo "Warning: MTP draft file not found or not specified. Skipping MTP args."
+                    fi
+                fi
+            fi
 
-            # Move the model to the storage directory
-            mv "$file" "$modelstorage/"
-            model_path="$modelstorage/$file"
-
-            echo "${alias}|${model_path}|${custom_args}" >> "$MODEL_LIST_FILE"
-            echo "Added and moved: $alias to $modelstorage"
-        else
-            echo "Skipping $file"
+            read -rp "Action for main model: [M]ove to storage, [K]eep in place? [M/k] " action
+            if [[ "${action:-M}" =~ ^[Mm]$ ]]; then
+                mv "$file" "$modelstorage/"
+                echo "${alias}|$modelstorage/$file|$custom_args" >> "$MODEL_LIST_FILE"
+                echo "Moved and added: $alias"
+            else
+                local abs_path="$PWD/$file"
+                echo "${alias}|$abs_path|$custom_args" >> "$MODEL_LIST_FILE"
+                echo "Kept in place and added: $alias"
+            fi
         fi
     done
-    [ "$found" -eq 0 ] && echo "No new models found."
+}
+
+scan_sd_models() {
+    echo "Scanning $PWD for SD models..."
+    shopt -s nullglob
+    mkdir -p "$sdmodelstorage"
+    
+    mapfile -t files < <(ls -1 *.{ckpt,safetensors,gguf} 2>/dev/null)
+    if [ ${#files[@]} -eq 0 ]; then echo "No models found."; return; fi
+
+    echo -e "\nFiles in current directory:"
+    for i in "${!files[@]}"; do printf "%2d) %s\n" "$((i+1))" "${files[$i]}"; done
+
+    get_file_by_idx() {
+        local idx=$1
+        if [[ "$idx" =~ ^[0-9]+$ ]] && [ "$idx" -ge 1 ] && [ "$idx" -le "${#files[@]}" ]; then
+            echo "${files[$((idx-1))]}"
+        fi
+    }
+
+    read -rp "Select main Diffusion Model (number): " m_idx
+    main_model=$(get_file_by_idx "$m_idx")
+    [ -z "$main_model" ] && { echo "Invalid main model selection."; return; }
+    
+    default_alias="${main_model%.*}"
+    read -rp "Enter alias [$default_alias]: " alias
+    alias="${alias:-$default_alias}"
+
+    echo -e "\nOptional Components (select number or leave blank):"
+    read -rp "Select VAE: " vae_idx; vae_path=$(get_file_by_idx "$vae_idx")
+    read -rp "Select CLIP-L: " clip_idx; clip_path=$(get_file_by_idx "$clip_idx")
+    read -rp "Select T5-XXL: " t5_idx; t5_path=$(get_file_by_idx "$t5_idx")
+    read -rp "Select LLM: " llm_idx; llm_path=$(get_file_by_idx "$llm_idx")
+    read -rp "Custom args: " custom_args
+
+    read -rp "Action for selected files: [M]ove to storage, [K]eep in place, [C]onvert to Q8 GGUF? [M/k/c] " action
+    
+    move_if_exists() {
+        if [ -n "$1" ] && [ -f "$1" ]; then
+            mv "$1" "$sdmodelstorage/"
+        fi
+    }
+
+    if [[ "${action:-M}" =~ ^[Mm]$ ]]; then
+        move_if_exists "$main_model"
+        move_if_exists "$vae_path"
+        move_if_exists "$clip_path"
+        move_if_exists "$t5_path"
+        move_if_exists "$llm_path"
+
+        echo "${alias}|$sdmodelstorage/$main_model|${vae_path:+$sdmodelstorage/$vae_path}|${clip_path:+$sdmodelstorage/$clip_path}|${t5_path:+$sdmodelstorage/$t5_path}|${llm_path:+$sdmodelstorage/$llm_path}|$custom_args" >> "$SD_MODEL_LIST_FILE"
+        echo "Models moved to storage. '$alias' added."
+    elif [[ "$action" =~ ^[Cc]$ ]]; then
+        local q8_out="$sdmodelstorage/${alias}_q8.gguf"
+        echo "Converting $main_model to Q8_0..."
+        if "$SD_DIR/build/bin/sd-cli" -M convert -m "$main_model" -o "$q8_out" --type q8_0; then
+            move_if_exists "$vae_path"
+            move_if_exists "$clip_path"
+            move_if_exists "$t5_path"
+            move_if_exists "$llm_path"
+            
+            read -rp "Conversion successful! Delete original $main_model? [y/N] " del_orig
+            if [[ "$del_orig" =~ ^[Yy]$ ]]; then
+                rm -f "$main_model"
+            else
+                echo "Kept original $main_model."
+            fi
+
+            echo "${alias}|$q8_out|${vae_path:+$sdmodelstorage/$vae_path}|${clip_path:+$sdmodelstorage/$clip_path}|${t5_path:+$sdmodelstorage/$t5_path}|${llm_path:+$sdmodelstorage/$llm_path}|$custom_args" >> "$SD_MODEL_LIST_FILE"
+            echo "Converted to Q8 and added to storage: $alias"
+        else
+            echo "Conversion failed!"
+        fi
+    else
+        get_abs_path() {
+            if [ -n "$1" ] && [ -f "$1" ]; then
+                echo "$PWD/$1"
+            fi
+        }
+        
+        local abs_main=$(get_abs_path "$main_model")
+        local abs_vae=$(get_abs_path "$vae_path")
+        local abs_clip=$(get_abs_path "$clip_path")
+        local abs_t5=$(get_abs_path "$t5_path")
+        local abs_llm=$(get_abs_path "$llm_path")
+        
+        echo "${alias}|$abs_main|${abs_vae:+${abs_vae}}|${abs_clip:+${abs_clip}}|${abs_t5:+${abs_t5}}|${abs_llm:+${abs_llm}}|$custom_args" >> "$SD_MODEL_LIST_FILE"
+        echo "Models kept in place. '$alias' added."
+    fi
 }
 
 scan_prompts() {
     echo "Scanning $PWD for .txt prompt files..."
     shopt -s nullglob
-    local found=0
-
-    # Create prompts directory if it doesn't exist
     mkdir -p "$PROMPTS_DIR"
-
     for file in *.txt; do
-        found=1
-        echo -e "
-Found prompt file: $file"
-        read -rp "Add this prompt? [Y/n] " add_choice
-        add_choice="${add_choice:-Y}"
-        if [[ "$add_choice" =~ ^[Yy]$ ]]; then
+        echo -e "\nFound prompt file: $file"
+        read -rp "Add this prompt? [Y/n] " choice
+        if [[ "${choice:-Y}" =~ ^[Yy]$ ]]; then
             default_alias="${file%.*}"
             read -rp "Enter prompt alias [$default_alias]: " alias
             alias="${alias:-$default_alias}"
-            read -rp "Description (optional): " description
-
-            # Move the prompt to the storage directory
             cp "$file" "$PROMPTS_DIR/"
-            prompt_path="$PROMPTS_DIR/$file"
-
-            echo "${alias}|${prompt_path}|${description}" >> "$PROMPT_LIST_FILE"
-            echo "Added prompt: $alias to $PROMPTS_DIR"
-        else
-            echo "Skipping $file"
+            echo "${alias}|$PROMPTS_DIR/$file|" >> "$PROMPT_LIST_FILE"
+            echo "Added prompt: $alias"
         fi
     done
-    [ "$found" -eq 0 ] && echo "No prompt files found."
 }
 
 delete_model() {
-    [ ! -f "$MODEL_LIST_FILE" ] && { echo "No models saved!"; exit 1; }
-
-    echo "Saved models:"
-    mapfile -t models < "$MODEL_LIST_FILE"
-    for i in "${!models[@]}"; do
-        IFS='|' read -r alias path _ <<< "${models[$i]}"
-        printf "%2d) %-20s %s
-" "$((i+1))" "$alias" "$path"
-    done
-
-    read -rp "Enter number to delete: " num
-    index=$((num-1))
-    [ -z "${models[$index]}" ] && { echo "Invalid number!"; exit 1; }
-
-    tmpfile=$(mktemp)
-    for i in "${!models[@]}"; do
-        [ "$i" -ne "$index" ] && echo "${models[$i]}" >> "$tmpfile"
-    done
-    mv "$tmpfile" "$MODEL_LIST_FILE"
-    echo "Model deleted."
+    [ ! -f "$MODEL_LIST_FILE" ] && exit 1
+    local selected=$(cat "$MODEL_LIST_FILE" | awk -F'|' '{printf "%2d) %-20s %s [%s]\n", NR, $1, $2, $3}' | fzf --prompt="Select model to delete > ")
+    [ -z "$selected" ] && return
+    
+    local index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
+    IFS='|' read -r alias mpath _ <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
+    read -rp "Delete file $mpath? [y/N] " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] && rm -f "$mpath"
+    sed -i "${index}d" "$MODEL_LIST_FILE"
 }
 
 delete_prompt() {
-    [ ! -f "$PROMPT_LIST_FILE" ] && { echo "No prompts saved!"; exit 1; }
-
-    echo "Saved prompts:"
-    mapfile -t prompts < "$PROMPT_LIST_FILE"
-    for i in "${!prompts[@]}"; do
-        IFS='|' read -r alias path description <<< "${prompts[$i]}"
-        printf "%2d) %-20s %s
-" "$((i+1))" "$alias" "${description:-$path}"
-    done
-
-    read -rp "Enter number to delete: " num
-    index=$((num-1))
-    [ -z "${prompts[$index]}" ] && { echo "Invalid number!"; exit 1; }
-
-    tmpfile=$(mktemp)
-    for i in "${!prompts[@]}"; do
-        [ "$i" -ne "$index" ] && echo "${prompts[$i]}" >> "$tmpfile"
-    done
-    mv "$tmpfile" "$PROMPT_LIST_FILE"
-    echo "Prompt deleted."
+    [ ! -f "$PROMPT_LIST_FILE" ] && exit 1
+    local selected=$(cat "$PROMPT_LIST_FILE" | awk -F'|' '{printf "%2d) %-20s %s\n", NR, $1, $2}' | fzf --prompt="Select prompt to delete > ")
+    [ -z "$selected" ] && return
+    
+    local index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
+    sed -i "${index}d" "$PROMPT_LIST_FILE"
 }
 
 select_prompt() {
-    [ ! -f "$PROMPT_LIST_FILE" ] && { echo "No prompts saved. Use -ps to scan for prompts."; return 1; }
-
-    echo -e "
-Available prompts:"
-    echo "0) No system prompt"
-    mapfile -t prompts < "$PROMPT_LIST_FILE"
-    for i in "${!prompts[@]}"; do
-        IFS='|' read -r alias path description <<< "${prompts[$i]}"
-        printf "%2d) %-20s %s
-" "$((i+1))" "$alias" "${description:-$path}"
-    done
-
-    read -rp "Select prompt (0 for none): " prompt_num
-
-    if [ "$prompt_num" = "" ]; then
-        prompt_num=0
-    fi
-
-    if [ "$prompt_num" = "0" ]; then
+    [ ! -f "$PROMPT_LIST_FILE" ] && selected_prompt="" && return 0
+    local options="0) None\n$(cat "$PROMPT_LIST_FILE" | awk -F'|' '{printf "%2d) %s\n", NR, $1}')"
+    local selected=$(echo -e "$options" | fzf_with_usage prompts --prompt="Select Prompt > ")
+    [ -z "$selected" ] && selected_prompt="" && return 0
+    
+    local index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
+    if [ "$index" -eq 0 ]; then
         selected_prompt=""
-        return 0
+    else
+        IFS='|' read -r _ selected_prompt _ <<< "$(sed "${index}q;d" "$PROMPT_LIST_FILE")"
     fi
-
-    prompt_index=$((prompt_num-1))
-    [ -z "${prompts[$prompt_index]}" ] && { echo "Invalid selection!"; return 1; }
-
-    IFS='|' read -r _ selected_prompt _ <<< "${prompts[$prompt_index]}"
-    echo "Selected prompt: $(basename "$selected_prompt")"
 }
 
-install_script() {
-    $SUDO cp "$SCRIPT_PATH" /usr/local/bin/llm
-    echo script updated/installed!
+# =============================================================================
+# Launchers
+# =============================================================================
+
+run_sillytavern_standalone() {
+    ensure_repo "$SILLYTAVERN_DIR" "$SILLYTAVERN_REPO"
+    (cd "$SILLYTAVERN_DIR" && ./start.sh)
 }
 
 launch_sillytavern() {
-    echo -e "
-Starting llama-server with model..."
-    "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" $final_args &
-    llama_pid=$!
-    echo "llama-server PID: $llama_pid"
-
-    echo -e "
-Launching SillyTavern..."
-    (cd "$SILLYTAVERN_DIR" && ./start.sh)
+    start_llama_server 8080
+    run_sillytavern_standalone
+    kill "$llama_pid" 2>/dev/null
 }
 
-editllmdb() {
-    $EDITOR $MODEL_LIST_FILE
-}
+run_opencode_standalone() {
+    local OC_BIN="$OPENCODE_DIR/bin/opencode"
+    if [ ! -x "$OC_BIN" ]; then
+        echo "OpenCode is not installed locally!"
+        install_opencode || exit 1
+    fi
 
-edit_prompts() {
-    $EDITOR $PROMPT_LIST_FILE
-}
+    export OPENCODE_CFG="$OPENCODE_DIR/opencode.jsonc"
+    export SELECTED_ALIAS="$selected_alias"
+    mkdir -p "$OPENCODE_DIR"
 
-run_sillytavern() {
-    [ ! -d "$SILLYTAVERN_DIR" ] && {
-        echo "Installing SillyTavern..."
-        git clone "$SILLYTAVERN_REPO" "$SILLYTAVERN_DIR"
+    # Safely register the provider AND the model so it appears in the /models UI
+    node -e '
+    const fs = require("fs");
+    const path = process.env.OPENCODE_CFG;
+    const alias = process.env.SELECTED_ALIAS;
+
+    let cfg = { "$schema": "https://opencode.ai/config.json", provider: {} };
+
+    try {
+        if (fs.existsSync(path)) {
+            const content = fs.readFileSync(path, "utf8");
+            cfg = JSON.parse(content.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, "").replace(/,\s*([\}\]])/g, "$1"));
+        }
+    } catch (e) {
+        console.warn("Notice: Could not parse existing config, starting fresh.");
     }
 
-    (cd "$SILLYTAVERN_DIR" && ./start.sh)
+    cfg.provider = cfg.provider || {};
+    cfg.provider["llama-local"] = cfg.provider["llama-local"] || {
+        npm: "@ai-sdk/openai-compatible",
+        name: "llama.cpp (local)",
+        options: {
+            baseURL: "http://127.0.0.1:8080/v1",
+            apiKey: "dummy"
+        },
+        models: {}
+    };
+
+    // Ensure models object exists
+    cfg.provider["llama-local"].models = cfg.provider["llama-local"].models || {};
+
+    // Inject the specific model so it populates in the UI
+    if (alias) {
+        cfg.provider["llama-local"].models[alias] = {
+            name: "Local: " + alias
+        };
+    }
+
+    fs.writeFileSync(path, JSON.stringify(cfg, null, 2));
+    ' 2>/dev/null || echo "Warning: Failed to auto-update OpenCode config."
+
+    # Launch OpenCode
+    if [ -n "$selected_alias" ]; then
+        echo "Starting OpenCode with local model: $selected_alias"
+        "$OC_BIN" --model "llama-local/$selected_alias"
+    else
+        "$OC_BIN"
+    fi
 }
 
-install_oobabooga() {
-    [ ! -d "$OOBABOOGA_DIR" ] && {
-        echo "Installing text-generation-webui..."
-        git clone "$OOBABOOGA_REPO" "$OOBABOOGA_DIR"
+launch_opencode() {
+    start_llama_server 8080
+    run_opencode_standalone
+    kill "$llama_pid" 2>/dev/null
+}
+
+run_codehamr_standalone() {
+    local CH_BIN="$CODEHAMR_DIR/codehamr"
+    if [ ! -x "$CH_BIN" ]; then
+        echo "codehamr is not installed locally. Installing now..."
+        install_codehamr || exit 1
+    fi
+
+    if [ -n "$selected_alias" ]; then
+        mkdir -p .codehamr
+        cat > .codehamr/config.yaml <<EOF
+active: local
+models:
+    local:
+        llm: $selected_alias
+        url: http://localhost:8080
+        key: "dummy"
+        context_size: ${SELECTED_CTX:-8192}
+EOF
+    fi
+    
+    "$CH_BIN"
+}
+
+launch_codehamr() {
+    start_llama_server 8080
+    run_codehamr_standalone
+    kill "$llama_pid" 2>/dev/null
+}
+
+run_hermes_standalone() {
+    ensure_repo "$HERMES_DIR" "$HERMES_REPO"
+    cd "$HERMES_DIR" || exit
+    
+    if [ ! -d ".venv" ]; then
+        if ! command -v uv &> /dev/null; then
+            echo "Error: uv is not installed. Please install it first."
+            exit 1
+        fi
+        echo "Setting up Hermes Python environment..."
+        uv venv
+        uv pip install -e .
+    fi
+
+    export OPENAI_API_KEY="dummy"
+    export CUSTOM_BASE_URL="http://localhost:8080/v1"
+    export HERMES_INFERENCE_PROVIDER="custom"
+    
+    uv run hermes skills opt-out
+    uv run hermes --provider custom
+}
+
+launch_hermes() {
+    start_llama_server 8080
+    run_hermes_standalone
+    kill "$llama_pid" 2>/dev/null
+}
+
+install_pi() {
+    echo "Installing Pi coding agent locally..."
+    if ! command -v npm &> /dev/null; then
+        echo "Error: npm is not installed. Please install Node.js first."
+        return 1
+    fi
+    mkdir -p "$PI_DIR"
+    cd "$PI_DIR" || return 1
+    if [ ! -f package.json ]; then
+        npm init -y
+    fi
+    npm install @earendil-works/pi-coding-agent
+}
+
+run_pi_standalone() {
+    if [ ! -x "$PI_DIR/node_modules/.bin/pi" ]; then
+        echo "Pi is not installed locally."
+        install_pi || exit 1
+    fi
+
+    # Export variables just in case
+    export OPENAI_API_BASE_URL="${OPENAI_API_BASE_URL:-http://localhost:8080/v1}"
+    export OPENAI_API_BASE="${OPENAI_API_BASE:-http://localhost:8080/v1}"
+    export OPENAI_API_KEY="${OPENAI_API_KEY:-dummy}"
+    
+    export MODELS_FILE="$HOME/.pi/agent/models.json"
+    export SELECTED_ALIAS="$selected_alias"
+    mkdir -p "$HOME/.pi/agent"
+
+    node -e '
+    const fs = require("fs");
+    const path = process.env.MODELS_FILE;
+    const alias = process.env.SELECTED_ALIAS || "default";
+    const ctx = parseInt(process.env.SELECTED_CTX) || 128000;
+
+    let cfg = { providers: {} };
+    try {
+        if (fs.existsSync(path)) {
+            cfg = JSON.parse(fs.readFileSync(path, "utf8"));
+        }
+    } catch (e) {
+        console.warn("Notice: Could not parse existing models.json, starting fresh.");
     }
+
+    cfg.providers = cfg.providers || {};
+    cfg.providers["llama-local"] = {
+        baseUrl: "http://localhost:8080/v1",
+        api: "openai-completions",
+        apiKey: "dummy",
+        models: cfg.providers["llama-local"]?.models || []
+    };
+
+    const models = cfg.providers["llama-local"].models;
+    if (alias) {
+        const existing = models.find(m => m.id === alias);
+        if (existing) {
+            existing.contextWindow = ctx;
+        } else {
+            models.push({
+                id: alias,
+                name: "Local: " + alias,
+                contextWindow: ctx
+            });
+        }
+    }
+
+    fs.writeFileSync(path, JSON.stringify(cfg, null, 2));
+    ' 2>/dev/null || echo "Warning: Failed to update pi models.json."
+    
+    local PI_BIN="$PI_DIR/node_modules/.bin/pi"
+
+    if [ -n "$selected_alias" ]; then
+        echo "Starting Pi with local model: $selected_alias"
+        "$PI_BIN" --model "llama-local/$selected_alias"
+    else
+        "$PI_BIN"
+    fi
+}
+
+launch_pi() {
+    start_llama_server 8080
+    run_pi_standalone
+    kill "$llama_pid" 2>/dev/null
 }
 
 run_oobabooga() {
-    install_oobabooga
-
-    if [ "$USE_OPTIMIZED" = true ]; then
-        echo "Optimized llama.cpp backend enabled."
-        OOBABOOGA_LLAMA_BIN_DIR="/home/myky/mykysw/text-generation-webui/installer_files/env/lib/python3.11/site-packages/llama_cpp_binaries/bin"
-        OPTIMIZED_LLAMA_BIN_DIR="$HOME/mykysw/llama.cpp/build/bin"
-
-        if [ -d "$OOBABOOGA_LLAMA_BIN_DIR" ] && [ -d "$OPTIMIZED_LLAMA_BIN_DIR" ]; then
-            echo "Found llama.cpp binaries directories."
-            echo "Symlinking optimized binaries..."
-            for f in "$OPTIMIZED_LLAMA_BIN_DIR"/*; do
-                ln -sf "$f" "$OOBABOOGA_LLAMA_BIN_DIR/"
-            done
-            echo "Symlinking complete."
-        else
-            echo "Warning: Could not find the llama.cpp binaries directories in text-generation-webui or the optimized build."
-        fi
-    fi
-
-    # Link the model storage to the oobabooga models directory
+    ensure_repo "$OOBABOOGA_DIR" "$OOBABOOGA_REPO"
     ln -sfn "$modelstorage" "$OOBABOOGA_DIR/models"
-
     (cd "$OOBABOOGA_DIR" && ./start_linux.sh --model-dir "$modelstorage")
 }
 
-launch_crush() {
-    if [ ! -f "$HOME/.local/share/crush/crush.json" ]; then
-        echo "Setting up Crush..."
-        cat > "$HOME/.local/share/crush/crush.json" <<'EOF'
-{
-  "$schema": "https://charm.land/crush.json",
-  "providers": {
-    "llamacpp": {
-      "type": "openai",
-      "base_url": "http://localhost:8080/v1",
-      "api_key": "dummy",
-      "models": [
-        {
-          "id": "llama",
-          "name": "Llama via llama.cpp",
-          "cost_per_1m_in": 0,
-          "cost_per_1m_out": 0,
-          "context_window": 8048,
-          "default_max_tokens": 1000
-        }
-      ]
-    }
-  }
+
+launch_odysseus() {
+    start_llama_server 8080
+    ensure_repo "$ODYSSEUS_DIR" "$ODYSSEUS_REPO"
+    cd "$ODYSSEUS_DIR" || exit
+    if [ ! -d "venv" ] && [ ! -d ".venv" ]; then
+        uv venv
+        uv pip install -r requirements.txt
+        uv run python setup.py
+    fi
+    uv run uvicorn app:app --host 127.0.0.1 --port 7000
+    kill "$llama_pid" 2>/dev/null
 }
-EOF
+
+run_odysseus_standalone() {
+    ensure_repo "$ODYSSEUS_DIR" "$ODYSSEUS_REPO"
+    cd "$ODYSSEUS_DIR" || exit
+    if [ ! -d "venv" ] && [ ! -d ".venv" ]; then
+        uv venv
+        uv pip install -r requirements.txt
+        uv run python setup.py
+    fi
+    uv run uvicorn app:app --host 127.0.0.1 --port 7000
+}
+
+
+run_sd() {
+    [ ! -f "$SD_MODEL_LIST_FILE" ] && { echo "No SD models! Use -ssd to scan."; return 1; }
+    local selected=$(cat "$SD_MODEL_LIST_FILE" | awk -F'|' '{printf "%2d) %-20s [%s]\n", NR, $1, $7}' | fzf_with_usage sd_models --prompt="Select SD model > ")
+    [ -z "$selected" ] && return
+    
+    local index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
+    IFS='|' read -r alias main vae clip t5 llm extra <<< "$(sed "${index}q;d" "$SD_MODEL_LIST_FILE")"
+    
+    local sd_mode=$(echo -e "1) Private Server\n2) Public Server" | fzf_with_usage sd_modes --prompt="Mode > " | awk '{print $1}' | tr -d ')')
+    [ -z "$sd_mode" ] && return
+
+    if [ ! -x "$SD_DIR/build/bin/sd-server" ]; then
+        echo "Error: sd-server binary not found!"
+        echo "Please compile it first by running: llm -csd"
+        return
     fi
 
-    echo -e "
-Starting llama-server with model..."
-    "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" $final_args > llama-server.log 2>&1 &
-    llama_pid=$!
-    echo "llama-server PID: $llama_pid"
+    cmd=("$SD_DIR/build/bin/sd-server")
+    [ "$sd_mode" == "2" ] && cmd+=("-l" "0.0.0.0")
 
-    echo -e "
-Launching Crush..."
-    crush
-    kill $llama_pid
+    if [ -n "$vae" ] || [ -n "$clip" ] || [ -n "$t5" ] || [ -n "$llm" ]; then
+        cmd+=("--diffusion-model" "$main")
+    else
+        cmd+=("-m" "$main")
+    fi
+
+    [ -n "$vae" ] && cmd+=("--vae" "$vae")
+    [ -n "$clip" ] && cmd+=("--clip_l" "$clip")
+    [ -n "$t5" ] && cmd+=("--t5xxl" "$t5")
+    [ -n "$llm" ] && cmd+=("--llm" "$llm")
+    
+    final_args="$DEFAULT_SD_ARGS $extra"
+    echo -e "\n[DEBUG] Running command: ${cmd[*]} $final_args\n"
+    echo "Starting Stable Diffusion server for '$alias'..."
+    run_pinned "${cmd[@]}" $final_args
 }
 
 run_model() {
-    [ ! -f "$MODEL_LIST_FILE" ] && { echo "No models saved!"; exit 1; }
+    local target=$1
+    if [ "$target" == "sd" ]; then
+        run_sd
+        return
+    elif [ "$target" == "llama" ]; then
+        # Skip the prompt, just fall through to LLM listing
+        :
+    else
+        local mtype=$(echo -e "1) LLM (Llama)\n2) SD (Stable Diffusion)" | fzf_with_usage types --prompt="Choose Type > " | awk '{print $1}' | tr -d ')')
+        [ -z "$mtype" ] && return
+        if [ "$mtype" == "2" ]; then
+            run_sd
+            return
+        fi
+    fi
 
-    echo "Available models:"
-    mapfile -t models < "$MODEL_LIST_FILE"
-    for i in "${!models[@]}"; do
-        IFS='|' read -r alias path custom <<< "${models[$i]}"
-        printf "%2d) %-20s %s
-" "$((i+1))" "$alias" "${custom:-default settings}"
-    done
+    [ ! -f "$MODEL_LIST_FILE" ] && { echo "No models!"; exit 1; }
+    local selected=$(cat "$MODEL_LIST_FILE" | awk -F'|' '{printf "%2d) %-20s [%s]\n", NR, $1, $3}' | fzf_with_usage models --prompt="Select model > ")
+    [ -z "$selected" ] && return
+    
+    local index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
+    IFS='|' read -r selected_alias selected_path selected_custom <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
+    final_args="$DEFAULT_MODEL_ARGS $selected_custom"
 
-    read -rp "Select model: " num
-    index=$((num-1))
-    [ -z "${models[$index]}" ] && { echo "Invalid selection!"; exit 1; }
-
-    IFS='|' read -r selected_alias selected_path selected_custom <<< "${models[$index]}"
-    final_args="${selected_custom:-$DEFAULT_MODEL_ARGS}"
-
-    echo -e "
-Choose mode:"
-    echo "1) CLI Mode"
-    echo "2) Private Server Mode"
-    echo "3) Public server Mode"
-    echo "4) Private Server + SillyTavern Mode"
-    echo "5) Private Server + Crush Mode"
-    read -rp "Enter choice: " mode
-
+    # Append server-mode flags for server/public modes
     case $mode in
-        1)  select_prompt
-            llama_flags="--no-display-prompt"
-            if [ -n "$selected_prompt" ]; then
-                "$LLAMA_DIR/build/bin/llama-cli" -m "$selected_path" --system-prompt-file "$selected_prompt" $llama_flags $final_args
-            else
-                "$LLAMA_DIR/build/bin/llama-cli" -m "$selected_path" $llama_flags $final_args
+        2|3) final_args="$SERVER_ARGS $final_args" ;;
+    esac
+
+    if [ "$MAX_VRAM_MB" -gt 0 ] && [ -f "$selected_path" ]; then
+        echo -e "\n[Auto-NGL] Calculating optimal VRAM offload..."
+        
+        local NGL_CACHE_FILE="$CONFIG_DIR/ngl_cache.txt"
+        [ ! -f "$NGL_CACHE_FILE" ] && touch "$NGL_CACHE_FILE"
+        
+        local layers=$(awk -F'|' -v path="$selected_path" '$1 == path {print $2; exit}' "$NGL_CACHE_FILE")
+        
+        if [ -z "$layers" ]; then
+            layers=$(uv run -q --with gguf python -c "import gguf, sys; r = gguf.GGUFReader(sys.argv[1]); print(next(v for k,v in r.fields.items() if 'block_count' in k).parts[-1].tolist()[0])" "$selected_path" 2>/dev/null)
+            if [ -n "$layers" ] && [ "$layers" -gt 0 ]; then
+                # Remove old entry if it exists (for robustness)
+                sed -i "\|^$selected_path|d" "$NGL_CACHE_FILE" 2>/dev/null || true
+                echo "$selected_path|$layers" >> "$NGL_CACHE_FILE"
             fi
-            ;;
-        2) "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" $final_args ;;
-        3) "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" $final_args --host 0.0.0.0 ;;
+        else
+            echo "[Auto-NGL] Fast-loaded layer count from cache!"
+        fi
+        if [ -n "$layers" ] && [ "$layers" -gt 0 ]; then
+            local filesize_bytes=$(stat -c%s "$selected_path")
+            local filesize_mb=$((filesize_bytes / 1024 / 1024))
+            local mb_per_layer=$((filesize_mb / layers))
+            
+            # The vocabulary/embeddings and output tensor usually take up the equivalent of ~2.5 layers of data.
+            local tensor_overhead_mb=$(( (mb_per_layer * 5) / 2 ))
+            
+            # The user requested that the target ignores context size, so we only reserve base tensor overhead
+            local available_vram=$((MAX_VRAM_MB - tensor_overhead_mb))
+            [ "$available_vram" -lt 0 ] && available_vram=0
+            
+            if [ "$mb_per_layer" -gt 0 ]; then
+                local calculated_ngl=$((available_vram / mb_per_layer))
+                [ "$calculated_ngl" -gt "$layers" ] && calculated_ngl=$layers
+                echo "[Auto-NGL] Model: ${filesize_mb}MB / ${layers} layers (~${mb_per_layer}MB per layer)"
+                echo "[Auto-NGL] Setting -ngl to $calculated_ngl"
+                
+                final_args=$(echo "$final_args" | sed -E 's/-ngl [0-9]+//g')
+                final_args="-ngl $calculated_ngl $final_args"
+            fi
+        else
+            echo "[Auto-NGL] Failed to read layer count from GGUF. Falling back to default."
+        fi
+    fi
+
+    local mode_menu="1) CLI\n2) Server\n3) Public\n4) Silly\n5) OpenCode\n6) Odysseus\n7) Codehamr\n8) Hermes\n9) Pi"
+    local mode=$(echo -e "$mode_menu" | fzf_with_usage modes --prompt="Mode > " | awk '{print $1}' | tr -d ')')
+    [ -z "$mode" ] && return
+    
+    case $mode in
+        1) select_prompt
+           [ ! -x "$LLAMA_DIR/build/bin/llama-cli" ] && { echo "Error: llama-cli not compiled!"; return; }
+           run_pinned "$LLAMA_DIR/build/bin/llama-cli" -m "$selected_path" ${selected_prompt:+--system-prompt-file "$selected_prompt"} --no-display-prompt $final_args ;;
+        2) [ ! -x "$LLAMA_DIR/build/bin/llama-server" ] && { echo "Error: llama-server not compiled!"; return; }
+           run_pinned "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" $final_args ;;
+        3) [ ! -x "$LLAMA_DIR/build/bin/llama-server" ] && { echo "Error: llama-server not compiled!"; return; }
+           run_pinned "$LLAMA_DIR/build/bin/llama-server" -m "$selected_path" $final_args --host 0.0.0.0 ;;
         4) launch_sillytavern ;;
-        5) launch_crush ;;
-        *) echo "Invalid choice!"; exit 1 ;;
+        5) launch_opencode ;;
+        6) launch_odysseus ;;
+        7) launch_codehamr ;;
+        8) launch_hermes ;;
+        9) launch_pi ;;
+        *) ;;
     esac
 }
 
+# =============================================================================
+# Main Entry Point
+# =============================================================================
+
+TARGET="all"
+if [ -f "$DEFAULT_TARGET_FILE" ]; then
+    TARGET=$(cat "$DEFAULT_TARGET_FILE")
+fi
+
+if [[ "$1" =~ ^(llama|llm|l)$ ]]; then
+    TARGET="llm"
+    shift
+elif [[ "$1" =~ ^(sd|s)$ ]]; then
+    TARGET="sd"
+    shift
+fi
+
 case "$1" in
-    -is|--installscr)    install_script ;;
-    -i|--install)        install_llama ;;
-    -u|--upgrade)        upgrade_llama ;;
-    -e|--edit)           edit_script ;;
-    -s|--scan)           scan_models ;;
-    -d|--delete)         delete_model ;;
-    -r|--run-silly)      run_sillytavern ;;
-    -o|--run-ooba)       run_oobabooga ;;
-    -B|--blis)           blis ;;
-    -Re|--reset)         reset_build ;;
-    -h|--help)           print_help ;;
-    -C|--configure)      configure ;;
-    -m|--modellistbedit) editllmdb ;;
-    -ps|--scan-prompts)  scan_prompts ;;
+    -is|--installscr) install_script ;;
+    -t|--toggle)      toggle_target "$2" ;;
+    -i|--install)
+        [ "$TARGET" == "all" ] && install_all
+        [ "$TARGET" == "llm" ] && install_llm_core
+        [ "$TARGET" == "sd" ] && install_sd_core
+        ;;
+    -u|--upgrade)
+        [ "$TARGET" == "all" ] && upgrade_all
+        [ "$TARGET" == "llm" ] && upgrade_llm_core
+        [ "$TARGET" == "sd" ] && upgrade_sd_core
+        ;;
+    -e|--edit)        edit_script ;;
+    -s|--scan)
+        [ "$TARGET" == "all" ] && { scan_models; scan_sd_models; }
+        [ "$TARGET" == "llm" ] && scan_models
+        [ "$TARGET" == "sd" ] && scan_sd_models
+        ;;
+    -d|--delete)      delete_model ;;
+    -r|--run-silly)   run_sillytavern_standalone ;;
+    -oc|--run-opencode) run_opencode_standalone ;;
+    -ch|--run-codehamr) run_codehamr_standalone ;;
+    -he|--run-hermes) run_hermes_standalone ;;
+    -pi|--run-pi)     run_pi_standalone ;;
+    -o|--run-ooba)    run_oobabooga ;;
+    -O|--run-odys)    run_odysseus_standalone ;;
+    -sd|--stable-diff) run_sd ;;
+    -h|--help)        print_help ;;
+    -Re|--reset)
+        [ "$TARGET" == "all" ] && reset_all
+        [ "$TARGET" == "llm" ] && reset_llm
+        [ "$TARGET" == "sd" ] && reset_sd
+        ;;
+    -C|--configure)
+        [ "$TARGET" == "all" ] && { configure_llm; configure_sd; }
+        [ "$TARGET" == "llm" ] && configure_llm
+        [ "$TARGET" == "sd" ] && configure_sd
+        ;;
+    -m|--modellistedit)
+        [ "$TARGET" == "all" ] && { $EDITOR "$MODEL_LIST_FILE"; $EDITOR "$SD_MODEL_LIST_FILE"; }
+        [ "$TARGET" == "llm" ] && $EDITOR "$MODEL_LIST_FILE"
+        [ "$TARGET" == "sd" ] && $EDITOR "$SD_MODEL_LIST_FILE"
+        ;;
+    -ps|--scan-prompts) scan_prompts ;;
     -pd|--delete-prompt) delete_prompt ;;
-    -pe|--edit-prompts)  edit_prompts ;;
-    -opb|--OpenBLAS)     Openblas ;;
-    -c|--compile)        compile_llama ;;
-    *)                   run_model ;;
+    -pe|--edit-prompts) $EDITOR "$PROMPT_LIST_FILE" ;;
+    -c|--compile)
+        [ "$TARGET" == "all" ] && compile_all
+        [ "$TARGET" == "llm" ] && compile_llm_core
+        [ "$TARGET" == "sd" ] && compile_sd_core
+        ;;
+    *)                
+        [ "$TARGET" == "llm" ] && run_model "llama"
+        [ "$TARGET" == "sd" ] && run_model "sd"
+        [ "$TARGET" == "all" ] && run_model "all"
+        ;;
 esac

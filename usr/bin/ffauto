@@ -10,9 +10,10 @@ SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_NAME="$(basename "$0")"
 INSTALL_DIR="/usr/local/bin"
 EDITOR=kate
+LC_NUMERIC=C # for numers, some locales use , instead of . , if we dont use this crf calculation will throw errors on some locales.
 
 # Default settings
-VIDEO_CODEC="libx265"
+VIDEO_CODEC="libsvtav1"
 AUDIO_MODE="encode"          # "copy" or "encode"
 AUDIO_CODEC="libopus"      # used if AUDIO_MODE=encode
 AUDIO_BITRATE="96k"       # used if AUDIO_MODE=encode or for size calc
@@ -20,7 +21,7 @@ CONTAINER="mp4"
 BITRATE=""                 # auto or manual
 MAXRATE=""
 BUFSIZE=""
-PRESET=""
+PRESET="5"
 SUFFIX="_tra"
 DELETE_ORIGINAL=0
 EXTENSIONS=("mp4" "mkv" "avi" "mov" "webm" "gif")
@@ -36,17 +37,25 @@ EXTRA_OPTS=""
 FPS_LIMIT=""
 START_TIME=""              # Start time (e.g. 00:01:30)
 END_TIME=""                # End time (e.g. 00:05:45)
-MINTERP=""
+RESOLUTION_LIMIT_MP="2.5"
+MPDECIMATE_FRAC=""
+RESCALE_NOISE=""
 TARGET_HEIGHT=""
-nice="0"
-target_ssim=""             # Target ssim score (e.g. best good mid bad, or number 0.95....., enables CRF prediction)
-SSIM_SAMPLES=4             # Number of samples for ssim calculation
-SSIM_SAMPLE_DURATION=20    # Duration of each sample in seconds
+
+
+target_vmaf=""             # Target vmaf score (e.g. best good mid bad, or number 0.95....., enables CRF prediction)
+VMAF_SAMPLES=8           # Number of samples for ssim calculation
+VMAF_SAMPLE_DURATION=4    # Duration of each sample in seconds
 QUALITY="1"               # small slowdown or other stuff as too long keyframes, worth it most often.
 OPUS_COMP_LEVEL=10       # 10 best, 1 fastest
 OPUS_VBR=on # constrained= least space used, on= most space used, off= predictive
-PIX=""
+AUDIO_ONLY=0         # 1 = Audio only mode (no video)
+RECALC_VMAF=0        # 1 = Recalculate VMAF CRF for every file in folder mode
+nice="0"
 
+
+
+PIX="yuv420p"
 # yuv420p      # 8-bit 4:2:0 - Universal compatibility (most common)
 # yuv420p10le  # 10-bit 4:2:0 - Better quality, HDR support
 # yuv422p      # 8-bit 4:2:2 - Professional workflows
@@ -66,19 +75,42 @@ INTERRUPTED=0
 FFMPEG_PID=""
 
 # Convert human size (e.g. 50M, 1G) to bytes
+# Also supports percentage values (e.g. 50%) when original_size is provided
 size_to_bytes() {
   local val=${1^^}
-  if [[ $val =~ ^([0-9]+)(K|M|G)?$ ]]; then
+  local original_size=${2:-0}
+  
+  # Check if it's a percentage
+  if [[ $val =~ ^([0-9]+(\.[0-9]+)?)%$ ]]; then
+    local percent=${BASH_REMATCH[1]}
+    if [[ $original_size -gt 0 ]]; then
+      # Calculate percentage of original size
+      echo $(awk -v p="$percent" -v orig="$original_size" 'BEGIN { printf "%.0f", (p / 100) * orig }')
+    else
+      # Can't calculate percentage without original size
+      echo "0"
+    fi
+  # Check if it's a regular size value
+  elif [[ $val =~ ^([0-9]+(\.[0-9]+)?)(K|M|G)?$ ]]; then
     local num=${BASH_REMATCH[1]}
-    case ${BASH_REMATCH[2]} in
-      K) echo $((num * 1024)) ;;
-      M) echo $((num * 1024**2)) ;;
-      G) echo $((num * 1024**3)) ;;
-      *) echo $num ;;
+    case ${BASH_REMATCH[3]} in
+      K) echo $(awk -v n="$num" 'BEGIN { printf "%.0f", n * 1024 }') ;;
+      M) echo $(awk -v n="$num" 'BEGIN { printf "%.0f", n * 1024^2 }') ;;
+      G) echo $(awk -v n="$num" 'BEGIN { printf "%.0f", n * 1024^3 }') ;;
+      *) echo $(awk -v n="$num" 'BEGIN { printf "%.0f", n }') ;;
     esac
   else
-    echo "0";
+    echo "0"
   fi
+}
+
+time_to_seconds() {
+    local t=$1
+    echo "$t" | awk -F: '{
+        if (NF==3) print (($1 * 3600) + ($2 * 60) + $3);
+        else if (NF==2) print (($1 * 60) + $2);
+        else print $1;
+    }'
 }
 
 cleanup_and_exit() {
@@ -110,12 +142,11 @@ trap cleanup_and_exit SIGINT SIGTERM
 
 usage() {
   cat <<EOF
-Usage: $SCRIPT_NAME [options] {single|folder|interpolate|vmaf|diff} <file_or_dir>
+Usage: $SCRIPT_NAME [options] {single|folder|vmaf|diff} <file_or_dir>
 
 Modes:
   single             Convert one file
   folder             Convert all files in directory (recursively)
-  interpolate        Runs Rife interpolation on single file, 2x only
   vmaf               Calculates VMAF based on original and transcoded video
   diff               Shows difference between original and transcoded video
 
@@ -123,7 +154,7 @@ Options:
   -r                 Remove originals after successful conversion
   -f                 Force re-encoding even if file already uses target codec
   -2                 Use two-pass encoding
-  -S size            Target total file size (e.g. 50M, overrides -b)
+  -S size            Target total file size (e.g. 50M, 50%, overrides -b)
   -c codec           Video codec (default: $VIDEO_CODEC)
   -p preset          Encoder preset (default: $PRESET)
   -b bitrate         Target video bitrate (e.g. 5M)
@@ -132,7 +163,7 @@ Options:
   -a mode            Audio: "copy" or "encode" (default: $AUDIO_MODE)
   -k codec           Audio codec (if encoding; default: $AUDIO_CODEC)
   -q abr             Audio bitrate (if encoding; default: $AUDIO_BITRATE)
-  -x ext1,ext2,...   Comma-sep list of extensions (default: ${EXTENSIONS[*]})
+  -e ext1,ext2,...   Comma-sep list of extensions (default: ${EXTENSIONS[*]})
   -s suffix          Suffix for output filenames (default: $SUFFIX)
   -t container       Output container (default: $CONTAINER)
   -o directory       Output directory (default: same as input file)
@@ -141,23 +172,25 @@ Options:
   -G quality         Set global quality (1–51) for HEVC encoder
   -l logprefix       Prefix for two-pass log files (default: $LOG_PREFIX)
   -R height          Set vertical resolution; adds letterboxing to preserve aspect ratio
+  -D percent         Denoise and rescale (e.g. "75%")
   -T time            Start time (e.g. 00:01:30 or 90)
   -E time            End time (e.g. 00:05:45 or 345)
   -F fps             Limit frame rate
   -P pix_fmt         Pixel format (e.g. yuv420p, yuv420p10le, gray)
   -n value           Niceness value for ffmpeg (-20 highest, 19 lowest)
-  -M mode:rate       Motion interpolation mode (e.g. film:60, anime:48)
-                     Modes: film, anime, smooth, action
-                     Rate: target fps (e.g. 60)
+  -N                 Audio Only mode (drop video track, ignore video settings)
+  -K                 Recalculate VMAF target for EVERY file in folder mode (default: calc once, reuse)
   -X                 Extra options passed directly to ffmpeg
   -h                 Show this help
-  -V ssim            Target ssim score (e.g. best good mid bad, or number 0.95....., enables CRF prediction)
+  -V vmaf            Target vmaf score (e.g. best good mid bad, or number 0.95....., enables CRF prediction)
+  -M frac            Drop similar frames using mpdecimate filter. 1 is for biggest efficiency, lower values drop only more similar frames.
+  -L megapixels      Limit output resolution, e.g., 2.1 for 1080p.
 
 Management:
   --install name       Install this script to system-wide directory as <name>
   --installtermux name Install this script to Termux bin as <name>
   --remove             Uninstall this script (only if run from installed path)
-  --edit               Edit this script using \$EDITOR
+  --edit               Edit this script using $EDITOR
   --export             Export this script to current directory
   --listall            List all available FFmpeg encoders
   --listcodec name     Show detailed info about specified encoder
@@ -226,13 +259,13 @@ if [[ "${1-}" == "diff" && $# -eq 3 ]]; then
     OUTNAME="diff_${BASENAME%.*}.mp4"
     ffmpeg -i "$REF" -i "$DIST" \
       -filter_complex "[0:v]setpts=PTS-STARTPTS,fps=24[ref];[1:v]setpts=PTS-STARTPTS,fps=24[dist];[ref][dist]blend=all_mode=difference" \
-      -c:v libx265 -preset fast -crf 24 -an "$OUTNAME"
+      -c:v libx264 -preset fast -crf 10 -an "$OUTNAME"
     echo "Saved diff as $OUTNAME"
     exit
 fi
 
 # Parse options
-while getopts ":rfc:p:b:m:u:a:k:q:s:t:o:h:C:Q:G:l:S:P:2X:X:n:R:T:E:F:M:V:" opt; do
+while getopts ":rfc:p:b:m:u:a:k:K:q:s:e:t:o:h:C:Q:G:l:S:P:2X:n:R:T:E:F:V:D:M:L:N" opt; do
   case $opt in
     r) DELETE_ORIGINAL=1 ;;
     f) FORCE_ENCODE=1 ;;
@@ -248,6 +281,7 @@ while getopts ":rfc:p:b:m:u:a:k:q:s:t:o:h:C:Q:G:l:S:P:2X:X:n:R:T:E:F:M:V:" opt; 
     q) AUDIO_BITRATE=$OPTARG ;;
     s) SUFFIX=$OPTARG ;;
     t) CONTAINER=$OPTARG ;;
+    e) EXTENSIONS=$OPTARG ;;
     o) OUTPUT_DIR=$OPTARG ;;
     C) CRF=$OPTARG ;;
     Q) QSCALE=$OPTARG ;;
@@ -258,11 +292,18 @@ while getopts ":rfc:p:b:m:u:a:k:q:s:t:o:h:C:Q:G:l:S:P:2X:X:n:R:T:E:F:M:V:" opt; 
     T) START_TIME=$OPTARG ;;
     E) END_TIME=$OPTARG ;;
     F) FPS_LIMIT=$OPTARG ;;
-    M) MINTERP=$OPTARG ;;
+    D) RESCALE_NOISE=$OPTARG ;;
     n) nice=$OPTARG ;;
+    N) AUDIO_ONLY=1 ;;
+    K) RECALC_VMAF=1 ;;
     P) PIX=$OPTARG ;;
-    V) target_ssim=$OPTARG ;;
+    V) target_vmaf=$OPTARG ;;
+    M) MPDECIMATE_FRAC=${OPTARG} ;;
+    L) RESOLUTION_LIMIT_MP=$OPTARG ;;
     h) usage ;;
+    :)
+      usage
+      ;;
     *) usage ;;
   esac
 done
@@ -271,6 +312,80 @@ shift $((OPTIND - 1))
 MODE=$1
 TARGET=$2
 [[ -n "$OUTPUT_DIR" && ! -d "$OUTPUT_DIR" ]] && mkdir -p "$OUTPUT_DIR"
+
+setup_codec_settings() {
+    local codec="$VIDEO_CODEC"
+    local quality="$QUALITY"
+
+    PASS1=""
+    PASS2=""
+    NORM=""
+    QUALITY_PARAMS=""
+    VBV=""
+
+    if [[ "$codec" == "libx265" ]]; then
+        [[ -n "$BITRATE" ]] && VBV="bitrate=${BITRATE}"
+        [[ -n "$MAXRATE" ]] && VBV="${VBV:+$VBV:}vbv-maxrate=${MAXRATE}"
+        [[ -n "$BUFSIZE" ]] && VBV="${VBV:+$VBV:}vbv-bufsize=${BUFSIZE}"
+
+        if [[ "$quality" == "1" ]]; then
+            QUALITY_PARAMS="rc-lookahead=40:keyint=2400:min-keyint=2400:cutree=1:psy-rdoq=1.0:aq-mode=1:aq-strength=1.2:psy-rd=1.5:qcomp=0.5:sao=1"
+        fi
+
+        PASS1="-x265-params pass=1${VBV:+:$VBV}${QUALITY_PARAMS:+:$QUALITY_PARAMS}"
+        PASS2="-x265-params pass=2${VBV:+:$VBV}${QUALITY_PARAMS:+:$QUALITY_PARAMS}"
+        NORM="-x265-params ${QUALITY_PARAMS}"
+
+    elif [[ "$codec" == "libsvtav1" ]]; then
+        local svt_base=""
+        if [[ "$quality" == "1" ]]; then
+            svt_base="tune=0:keyint=600:lookahead=120:hierarchical-levels=4:enable-qm=1:enable-dlf=2:qp-scale-compress-strength=2:tile-columns=0:tile-rows=0:qm-min=6:qm-max=15:tf-strength=4:kf-tf-strength=2:variance-boost-strength=1:sharpness=0:noise-adaptive-filtering=3:ac-bias=2.0:noise-norm-strength=2:sharp-tx=1:chroma-qm-min=0"
+        fi
+
+        if [[ -n "$svt_base" ]]; then
+            QUALITY_PARAMS="-svtav1-params $svt_base"
+            NORM="-svtav1-params ${svt_base}:irefresh-type=1:enable-overlays=1"
+        else
+            QUALITY_PARAMS=""
+            NORM="-svtav1-params irefresh-type=1:enable-overlays=1"
+        fi
+
+        PASS1="-pass 1 $QUALITY_PARAMS"
+        PASS2="-pass 2 $QUALITY_PARAMS"
+
+    elif [[ "$codec" == "libx264" ]]; then
+        if [[ "$quality" == "1" ]]; then
+            QUALITY_PARAMS="-bf 2 -g 9999 -keyint_min 9999 -sc_threshold 0"
+        fi
+
+        PASS1="-pass 1 $QUALITY_PARAMS"
+        PASS2="-pass 2 $QUALITY_PARAMS"
+        NORM="$QUALITY_PARAMS"
+
+    elif [[ "$codec" == "hevc_qsv" ]]; then
+        if [[ "$quality" == "1" ]]; then
+            QUALITY_PARAMS="-bf 2 -g 9999 -keyint_min 9999 -sc_threshold 0 -extbrc 1 -look_ahead_depth 100"
+        fi
+
+        PASS1="pass=1 $QUALITY_PARAMS"
+        PASS2="pass=2 $QUALITY_PARAMS"
+        NORM="$QUALITY_PARAMS"
+
+    elif [[ "$codec" == "hevc_vulkan" ]]; then
+        if [[ "$quality" == "1" ]]; then
+            QUALITY_PARAMS="-idr_interval 600 -tune hq -profile main10 -tier high -level 6.2"
+        fi
+
+        PASS1="-init_hw_device vulkan -pass 1 $QUALITY_PARAMS"
+        PASS2="-init_hw_device vulkan -pass 2 $QUALITY_PARAMS"
+        NORM="-init_hw_device vulkan $QUALITY_PARAMS"
+
+    else
+        PASS1="-pass 1"
+        PASS2="-pass 2"
+        NORM=""
+    fi
+}
 
 # Build audio flags and return audio bitrate in bps for size calc
 audio_flags() {
@@ -306,264 +421,233 @@ audio_flags() {
     echo "$codec_flags"
 }
 
-get_audio_bitrate_bps() {
-  if [[ "$AUDIO_MODE" == "encode" ]]; then
-    echo $(( $(size_to_bytes "$AUDIO_BITRATE") * 8 ))
-  else
-    ffprobe -v error -select_streams a:0 -show_entries stream=bit_rate -of default=nw=1:nk=1 "$1"
-  fi
+
+
+build_filter_chain() {
+    local infile="$1"
+    local filter_parts=()
+    local is_vulkan=false
+
+    # Check if VIDEO_CODEC contains vulkan
+    if [[ "$VIDEO_CODEC" == *"vulkan"* ]]; then
+        is_vulkan=true
+    fi
+
+    if [[ -n "$RESOLUTION_LIMIT_MP" ]]; then
+        local res_info=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$infile")
+        local width=$(echo $res_info | cut -d'x' -f1)
+        local height=$(echo $res_info | cut -d'x' -f2)
+        local current_mp=$(echo "scale=2; $width * $height / 1000000" | bc)
+        if (( $(echo "$current_mp > $RESOLUTION_LIMIT_MP" | bc -l) )); then
+            local ratio=$(echo "scale=10; sqrt($RESOLUTION_LIMIT_MP * 1000000 / ($width * $height))" | bc -l)
+            local new_width=$(printf "%.0f" $(echo "$width * $ratio" | bc -l))
+            local new_height=$(printf "%.0f" $(echo "$height * $ratio" | bc -l))
+            # Ensure dimensions are even
+            new_width=$((new_width / 2 * 2))
+            new_height=$((new_height / 2 * 2))
+            filter_parts+=("scale=${new_width}:${new_height}:flags=lanczos")
+            echo "INFO: Downscaling to ${new_width}x${new_height} to meet ${RESOLUTION_LIMIT_MP}MP limit." >&2
+        fi
+    fi
+
+    if [[ -n "$MPDECIMATE_FRAC" ]]; then
+        filter_parts+=(mpdecimate=frac=$MPDECIMATE_FRAC)
+    fi
+
+    if [[ -n "$TARGET_HEIGHT" ]]; then
+        filter_parts+=("scale=-2:${TARGET_HEIGHT}:flags=lanczos,pad=ceil(iw/2)*2:ceil(${TARGET_HEIGHT}/2)*2:(ow-iw)/2:(oh-${TARGET_HEIGHT})/2:black")
+    fi
+
+    if [[ -n "$RESCALE_NOISE" ]]; then
+        # Parse percentage, removing '%'
+        local percentage=${RESCALE_NOISE//%/}
+        # Use awk for float calculations
+        local down_factor=$(awk -v p="$percentage" 'BEGIN { print p / 100 }')
+        local up_factor=$(awk -v d="$down_factor" 'BEGIN { print 1 / d }')
+        local rescale_filter="hqdn3d=1.5:1.5:6:6,zscale=w=trunc(iw*${down_factor}/2)*2:h=trunc(ih*${down_factor}/2)*2:f=lanczos,zscale=w=trunc(iw*${up_factor}/2)*2:h=trunc(ih*${up_factor}/2)*2:f=spline36"
+        filter_parts+=("$rescale_filter")
+    fi
+
+    # Add Vulkan-specific filters if using Vulkan codec
+    if [[ "$is_vulkan" == true ]]; then
+        # Add pixel format conversion and GPU upload for Vulkan
+        filter_parts+=("format=nv12" "hwupload")
+        echo "INFO: Added Vulkan GPU upload filters (format=nv12,hwupload)" >&2
+    fi
+
+    # Join all filter parts with a comma
+    local ifs_old="$IFS"
+    IFS=','
+    echo "${filter_parts[*]}"
+    IFS="$ifs_old"
 }
 
-# SSIM-based CRF prediction function
-predict_crf_for_ssim() {
+# VMAF-based CRF prediction function
+predict_crf_for_vmaf() {
     local infile="$1"
-    local target_ssim_input="$2"
-    local temp_dir="/tmp/ssim_predict_$"
+    local target_vmaf_input="$2"
+    local temp_dir="/tmp/vmaf_predict_$$"
     mkdir -p "$temp_dir"
 
-    # Convert word-based targets to numeric values
-    local target_ssim
-    case "${target_ssim_input,,}" in  # Convert to lowercase
-        "best")
-            target_ssim="0.995"
-            echo "🎯 Predicting CRF for target SSIM: $target_ssim (best quality)"
-            ;;
-        "good")
-            target_ssim="0.99"
-            echo "🎯 Predicting CRF for target SSIM: $target_ssim (good quality)"
-            ;;
-        "mid"|"medium")
-            target_ssim="0.98"
-            echo "🎯 Predicting CRF for target SSIM: $target_ssim (medium quality)"
-            ;;
-        "bad"|"low")
-            target_ssim="0.98"
-            echo "🎯 Predicting CRF for target SSIM: $target_ssim (low quality)"
-            ;;
+    # --- 1. SETTINGS ---
+    local samples_min=5        # <--- NEW: Minimum checks before exiting
+    local samples_max=12        # Max attempts
+    local sample_duration=10
+
+    # DYNAMIC LEARNING RATE
+    local lr_start=1.3
+    local lr_end=0.3
+
+    local tolerance=0.2
+    local current_crf=32
+
+    # --- 2. DURATION & TIME WINDOW SETUP ---
+
+
+    local total_duration
+    total_duration=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$infile")
+    total_duration=${total_duration%.*}
+
+    if [[ -z "$total_duration" ]]; then echo "❌ Error reading duration"; rm -rf "$temp_dir"; return 1; fi
+
+    local search_start search_end
+    if [[ -n "$START_TIME" ]]; then search_start=$(time_to_seconds "$START_TIME"); else search_start=15; fi
+    if [[ -n "$END_TIME" ]]; then
+        search_end=$(time_to_seconds "$END_TIME")
+        if (( search_end > total_duration )); then search_end=$total_duration; fi
+    else
+        search_end=$((total_duration - 20))
+    fi
+
+    local window_size=$((search_end - search_start))
+    if (( window_size < sample_duration )); then
+        search_start=0; search_end=$total_duration; window_size=$total_duration
+    fi
+
+    echo "🕐 Search Range: ${search_start}s to ${search_end}s (Min Steps: $samples_min)"
+
+    # --- 3. TARGET PARSING ---
+    local target_vmaf="95"
+    case "${target_vmaf_input,,}" in
+        "best"|"highest") target_vmaf="98" ;;
+        "good"|"high")      target_vmaf="97" ;;
+        "mid"|"medium")     target_vmaf="96" ;;
+        "low")       target_vmaf="95" ;;
+        "bad"|"lowest")        target_vmaf="94" ;;
         *)
-            # Assume it's a numeric value, validate it
-            if [[ "$target_ssim_input" =~ ^[0-9]*\.?[0-9]+$ ]] && (( $(echo "$target_ssim_input >= 0 && $target_ssim_input <= 1" | bc -l 2>/dev/null || echo 0) )); then
-                target_ssim="$target_ssim_input"
-                echo "🎯 Predicting CRF for target SSIM: $target_ssim"
-            else
-                echo "❌ Invalid SSIM target: $target_ssim_input"
-                echo "   Valid options: best (0.995), good (0.99), mid/medium (0.98), bad/low (0.97), or numeric value 0.0-1.0"
-                rm -rf "$temp_dir"
-                return 1
+            if [[ "$target_vmaf_input" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+                target_vmaf="$target_vmaf_input"
             fi
             ;;
     esac
 
-    # Get video duration - handle decimal values properly
-    local duration
-    duration=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$infile" 2>/dev/null)
-    if [[ -z "$duration" || "$duration" == "N/A" ]]; then
-        echo "❌ Could not get video duration"
-        rm -rf "$temp_dir"
-        return 1
-    fi
+    echo "🎯 Target VMAF: $target_vmaf | Starting CRF: $current_crf"
 
-    # Convert to integer seconds for easier handling
-    local duration_int
-    duration_int=$(printf "%.0f" "$duration")
+    # --- 4. THE ITERATIVE LOOP ---
+    for (( i=1; i<=samples_max; i++ )); do
 
-    echo "📊 Video duration: ${duration}s (${duration_int}s)"
+        # A. Setup Sample Time
+        local random_offset=$(( RANDOM % (window_size - sample_duration) ))
+        local start_time=$(( search_start + random_offset ))
+        local sample_file="$temp_dir/sample_${i}.mkv"
+        local run_crf=$(printf "%.0f" "$current_crf")
 
-    # Adjust sampling if video is too short
-    if (( duration_int < $((SSIM_SAMPLES * SSIM_SAMPLE_DURATION)) )); then
-        echo "⚠️  Video too short for $SSIM_SAMPLES samples, adjusting..."
-        if (( duration_int < 30 )); then
-            SSIM_SAMPLES=1
-            SSIM_SAMPLE_DURATION=$((duration_int - 5))
-            if (( SSIM_SAMPLE_DURATION < 5 )); then
-                SSIM_SAMPLE_DURATION=5
-            fi
+        # B. Calculate Dynamic Learning Rate
+        local current_lr
+        if (( samples_max > 1 )); then
+            current_lr=$(echo "$lr_start - (($lr_start - $lr_end) * ($i - 1) / ($samples_max - 1))" | bc -l)
         else
-            SSIM_SAMPLE_DURATION=$((duration_int / SSIM_SAMPLES))
+            current_lr=$lr_start
         fi
-        echo "   Adjusted to $SSIM_SAMPLES samples of ${SSIM_SAMPLE_DURATION}s each"
-    fi
+        local display_lr=$(printf "%.2f" "$current_lr")
 
-    # Generate sample timestamps - avoid the very beginning and end
-    local -a sample_times=()
-    local start_offset=15  # Skip first 15 seconds
-    local end_offset=20    # Skip last 20 seconds
-    local usable_duration=$((duration_int - start_offset - end_offset))
+        echo "🧪 Step $i/$samples_max (LR: $display_lr): Testing CRF $run_crf at ${start_time}s..."
 
-    for ((i=0; i<SSIM_SAMPLES; i++)); do
-        local start_time
-        if (( SSIM_SAMPLES == 1 )); then
-            start_time=$((start_offset + usable_duration / 4))  # Start at 25% through
-        else
-            start_time=$((start_offset + (usable_duration * i / (SSIM_SAMPLES - 1))))
-        fi
-        sample_times+=("$start_time")
-    done
+        # C. Encode
+        local filter_chain=$(build_filter_chain "$infile")
+        setup_codec_settings
 
-    # CRF search bounds - more conservative for libsvtav1
-    local crf_min=21
-    local crf_max=61
-    local tolerance=0.0015  # SSIM tolerance (smaller range since it's 0-1)
+        local encode_cmd=(
+            ffmpeg -hide_banner -nostdin -loglevel error -y
+            -ss "$start_time" -t "$sample_duration" -i "$infile"
+        )
+        [[ -n "$filter_chain" ]] && encode_cmd+=(-vf "$filter_chain")
 
-    echo "📊 Testing CRF range: $crf_min-$crf_max for SSIM target: $target_ssim"
-    echo "🕐 Sample times: ${sample_times[*]}"
+        encode_cmd+=(-c:v "${VIDEO_CODEC:-libsvtav1}")
+        [[ -n "$PRESET" ]] && encode_cmd+=(-preset "$PRESET")
 
-    while (( crf_max - crf_min > 2 )); do
-        local crf_mid=$(( (crf_min + crf_max) / 2 ))
+        # NORM first, then CRF override
+        encode_cmd+=($NORM)
+        encode_cmd+=(-crf "$run_crf")
 
-        echo "🧪 Testing CRF: $crf_mid"
+        if [[ "$NORM" != *"-pix_fmt"* ]]; then encode_cmd+=(-pix_fmt yuv420p); fi
+        encode_cmd+=(-an $EXTRA_OPTS "$sample_file")
 
-        # Test this CRF value with samples
-        local total_ssim=0
-        local valid_samples=0
-
-        for i in "${!sample_times[@]}"; do
-            local start_time="${sample_times[i]}"
-            local sample_encoded="$temp_dir/sample_${i}_crf${crf_mid}.${CONTAINER}"
-            local ssim_log="$temp_dir/ssim_${i}_crf${crf_mid}.log"
-
-            echo "   Encoding sample $((i+1))/$SSIM_SAMPLES (${SSIM_SAMPLE_DURATION}s from ${start_time}s)..."
-
-            # Encode sample with proper libsvtav1 settings
-            local encode_cmd=(
-                ffmpeg -hide_banner -nostdin -loglevel error
-                -ss "$start_time" -t "$SSIM_SAMPLE_DURATION" -i "$infile"
-                -c:v "$VIDEO_CODEC" -crf "$crf_mid" $EXTRA_OPTS
-            )
-
-            # Add preset if specified
-            [[ -n "$PRESET" ]] && encode_cmd+=(-preset "$PRESET")
-
-            # Add libsvtav1 specific options
-            if [[ "$VIDEO_CODEC" == "libsvtav1" ]]; then
-                encode_cmd+=(-svtav1-params "fast-decode=1:tune=0")
-            fi
-
-            # Add pixel format if specified, otherwise use safe default
-            if [[ -n "$PIX" ]]; then
-                encode_cmd+=(-pix_fmt "$PIX")
-            else
-                encode_cmd+=(-pix_fmt yuv420p)
-            fi
-
-            encode_cmd+=(-an -y "$sample_encoded")
-
-            if ! timeout 180 "${encode_cmd[@]}" 2>/dev/null; then
-                echo "   ⚠️  Sample $((i+1)) encoding failed or timed out, skipping"
-                rm -f "$sample_encoded"
-                continue
-            fi
-
-            # Verify the encoded sample exists and has reasonable size
-            if [[ ! -f "$sample_encoded" ]] || [[ $(stat -c%s "$sample_encoded" 2>/dev/null || echo 0) -lt 1024 ]]; then
-                echo "   ⚠️  Sample $((i+1)) encoded file is invalid, skipping"
-                rm -f "$sample_encoded"
-                continue
-            fi
-
-            echo "   Calculating SSIM for sample $((i+1))..."
-
-            # Calculate SSIM - much simpler and more reliable than MS-SSIM
-            local ssim_cmd=(
-                ffmpeg -hide_banner -nostdin -loglevel error
-                -ss "$start_time" -t "$SSIM_SAMPLE_DURATION" -i "$infile"
-                -i "$sample_encoded" $EXTRA_OPTS
-                -filter_complex "[0:v][1:v]ssim=stats_file=$ssim_log"
-                -f null -
-            )
-
-            local sample_ssim=""
-            if timeout 120 "${ssim_cmd[@]}" 2>/dev/null && [[ -f "$ssim_log" ]]; then
-                # Parse SSIM from stats file - extract only the numeric value after 'All:'
-                # Format: n:X Y:X.XXXXX U:X.XXXXX V:X.XXXYYY All:X.XXXYYY(extra_data)
-                sample_ssim=$(awk -F'All:' 'END {
-                    if (NF==2) {
-                        # Extract just the numeric part before any parentheses or spaces
-                        gsub(/\(.*/, "", $2)  # Remove everything from ( onwards
-                        gsub(/[[:space:]].*/, "", $2)  # Remove everything from first space onwards
-                        print $2
-                    }
-                }' "$ssim_log" 2>/dev/null)
-
-                # If that doesn't work, try averaging all frames with the same parsing
-                if [[ -z "$sample_ssim" || "$sample_ssim" == "0" ]]; then
-                    sample_ssim=$(awk -F'All:' '{
-                        if (NF==2) {
-                            # Extract just the numeric part
-                            gsub(/\(.*/, "", $2)
-                            gsub(/[[:space:]].*/, "", $2)
-                            if ($2 > 0) {
-                                sum += $2
-                                count++
-                            }
-                        }
-                    } END {
-                        if (count > 0) printf "%.6f", sum/count
-                    }' "$ssim_log" 2>/dev/null)
-                fi
-            fi
-
-            if [[ -n "$sample_ssim" && "$sample_ssim" != "0" && "$sample_ssim" != "0.000000" ]]; then
-                # Validate SSIM score is reasonable (0-1)
-                if (( $(echo "$sample_ssim >= 0 && $sample_ssim <= 1" | bc -l 2>/dev/null || echo 0) )); then
-                    total_ssim=$(echo "$total_ssim + $sample_ssim" | bc -l)
-                    valid_samples=$((valid_samples + 1))
-                    echo "   Sample $((i+1)): SSIM = $sample_ssim"
-                else
-                    echo "   ⚠️  Sample $((i+1)): Invalid SSIM score: $sample_ssim"
-                fi
-            else
-                echo "   ⚠️  Sample $((i+1)): SSIM calculation failed"
-            fi
-
-            # Cleanup sample files
-            rm -f "$sample_encoded" "$ssim_log"
-        done
-
-        if (( valid_samples == 0 )); then
-            echo "❌ No valid SSIM samples at CRF $crf_mid"
-            if (( crf_mid == (crf_min + crf_max) / 2 )); then
-                echo "❌ Cannot get any SSIM samples, prediction failed"
-                rm -rf "$temp_dir"
-                return 1
-            fi
-            # Try a different CRF value
-            if (( crf_mid < 35 )); then
-                crf_min=$crf_mid
-            else
-                crf_max=$crf_mid
-            fi
+        if ! "${encode_cmd[@]}"; then
+            echo "⚠️  Encode failed on sample $i, retrying..."
             continue
         fi
 
-        # Calculate average SSIM
-        local avg_ssim
-        avg_ssim=$(echo "scale=6; $total_ssim / $valid_samples" | bc -l)
-        echo "   Average SSIM: $avg_ssim (from $valid_samples samples)"
+        # D. VMAF Calc (Strict Sync)
+        local ref_res=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$infile")
+        local dist_res=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$sample_file")
+        local encoded_width=$(echo "$dist_res" | cut -d'x' -f1)
+        local encoded_height=$(echo "$dist_res" | cut -d'x' -f2)
 
-        # Check if we're close enough
-        local ssim_diff
-        ssim_diff=$(echo "$avg_ssim - $target_ssim" | bc -l)
-        if (( $(echo "${ssim_diff#-} <= $tolerance" | bc -l) )); then
-            echo "✅ Found suitable CRF: $crf_mid (SSIM: $avg_ssim)"
-            CRF="$crf_mid"
-            rm -rf "$temp_dir"
-            return 0
-        fi
-
-        # Adjust search bounds
-        if (( $(echo "$avg_ssim > $target_ssim" | bc -l) )); then
-            crf_min=$crf_mid
-            echo "   SSIM too high, trying higher CRF"
+        local complex_filter
+        if [[ "$ref_res" != "$dist_res" ]]; then
+            complex_filter="[0:v]scale=${encoded_width}:${encoded_height}:flags=lanczos,setpts=PTS-STARTPTS,fps=24[ref];[1:v]setpts=PTS-STARTPTS,fps=24[dist];[ref][dist]libvmaf=model=version=vmaf_v0.6.1"
         else
-            crf_max=$crf_mid
-            echo "   SSIM too low, trying lower CRF"
+            complex_filter="[0:v]setpts=PTS-STARTPTS,fps=24[ref];[1:v]setpts=PTS-STARTPTS,fps=24[dist];[ref][dist]libvmaf=model=version=vmaf_v0.6.1"
         fi
+
+        local vmaf_out
+        vmaf_out=$(ffmpeg -hide_banner -nostdin \
+            -ss "$start_time" -t "$sample_duration" -i "$infile" \
+            -i "$sample_file" \
+            -filter_complex "$complex_filter" \
+            -f null - 2>&1)
+
+        local vmaf_score
+        vmaf_score=$(echo "$vmaf_out" | grep -o "VMAF score: [0-9.]*" | awk '{print $3}')
+        if [[ -z "$vmaf_score" ]]; then vmaf_score=$(echo "$vmaf_out" | grep -o "VMAF.*[0-9.]" | grep -o "[0-9.]*" | tail -1); fi
+
+        # E. Analysis & Convergence Check
+        if [[ -z "$vmaf_score" ]] || (( $(echo "$vmaf_score < 40" | bc -l) )); then
+            echo "⚠️  Invalid VMAF ($vmaf_score). Retrying..."
+            rm -f "$sample_file"
+            continue;
+        fi
+
+        local diff=$(echo "$vmaf_score - $target_vmaf" | bc -l)
+        echo "   📊 Result: VMAF $vmaf_score (Diff: $diff)"
+
+        # Check for convergence
+        if (( $(echo "$diff >= -$tolerance && $diff <= $tolerance" | bc -l) )); then
+            if (( i >= samples_min )); then
+                echo "✅ Converged! Optimal CRF is $run_crf"
+                CRF="$run_crf"
+                rm -rf "$temp_dir"
+                return 0
+            else
+                echo "   ⏱️  Target met, but enforcing min samples ($i/$samples_min)... continuing."
+            fi
+        fi
+
+        # F. Apply Dynamic Learning Rate Adjustment
+        local adjustment=$(echo "$diff * $current_lr" | bc -l)
+        current_crf=$(echo "$current_crf + $adjustment" | bc -l)
+
+        if (( $(echo "$current_crf < 0" | bc -l) )); then current_crf=0; fi
+        if (( $(echo "$current_crf > 63" | bc -l) )); then current_crf=63; fi
+
+        echo "   🔄 Adjusting CRF by $adjustment -> Next Try: $current_crf"
+
+        rm -f "$sample_file"
     done
 
-    # Use the middle value if we exit the loop
-    CRF=$(( (crf_min + crf_max) / 2 ))
-    echo "🎯 Selected CRF: $CRF (estimated for SSIM: $target_ssim)"
+    CRF=$(printf "%.0f" "$current_crf")
+    echo "⚠️  Max steps reached. Using estimate CRF: $CRF"
     rm -rf "$temp_dir"
     return 0
 }
@@ -583,27 +667,13 @@ get_adjusted_duration() {
   # Parse and validate start time
   local start_seconds=0
   if [[ -n "$START_TIME" ]]; then
-    # Convert HH:MM:SS format to seconds if needed
-    if [[ "$START_TIME" =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
-      start_seconds=$(( (10#${BASH_REMATCH[1]} * 3600) + (10#${BASH_REMATCH[2]} * 60) + 10#${BASH_REMATCH[3]} ))
-    elif [[ "$START_TIME" =~ ^([0-9]+):([0-9]+)$ ]]; then
-      start_seconds=$(( (10#${BASH_REMATCH[1]} * 60) + 10#${BASH_REMATCH[2]} ))
-    else
-      start_seconds=$START_TIME
-    fi
+    start_seconds=$(time_to_seconds "$START_TIME")
   fi
 
   # Parse and validate end time
   local end_seconds=$full_duration
   if [[ -n "$END_TIME" ]]; then
-    # Convert HH:MM:SS format to seconds if needed
-    if [[ "$END_TIME" =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
-      end_seconds=$(( (10#${BASH_REMATCH[1]} * 3600) + (10#${BASH_REMATCH[2]} * 60) + 10#${BASH_REMATCH[3]} ))
-    elif [[ "$END_TIME" =~ ^([0-9]+):([0-9]+)$ ]]; then
-      end_seconds=$(( (10#${BASH_REMATCH[1]} * 60) + 10#${BASH_REMATCH[2]} ))
-    else
-      end_seconds=$END_TIME
-    fi
+    end_seconds=$(time_to_seconds "$END_TIME")
   fi
 
   # Calculate adjusted duration
@@ -647,7 +717,20 @@ compute_bitrate_from_size() {
 
   # Validate TARGET_SIZE
   [[ -z "$TARGET_SIZE" ]] && { echo "⚠️ TARGET_SIZE not set" >&2; return 1; }
-  size_bytes=$(size_to_bytes "$TARGET_SIZE")
+  
+  # Check if TARGET_SIZE is a percentage
+  local original_size=0
+  if [[ $TARGET_SIZE =~ ^([0-9]+(\.[0-9]+)?)%$ ]]; then
+    # Get original file size in bytes
+    original_size=$(stat -c%s "$infile" 2>/dev/null || echo 0)
+    if [[ $original_size -le 0 ]]; then
+      echo "⚠️ Could not determine original file size for percentage calculation" >&2
+      return 1
+    fi
+    echo "📊 Original file size: $((original_size/1024/1024))MB" >&2
+  fi
+  
+  size_bytes=$(size_to_bytes "$TARGET_SIZE" "$original_size")
   if ! [[ "$size_bytes" =~ ^[0-9]+$ ]] || (( size_bytes <= 0 )); then
     echo "⚠️ Invalid TARGET_SIZE: $TARGET_SIZE" >&2
     return 1
@@ -663,7 +746,7 @@ compute_bitrate_from_size() {
   # Dynamic container overhead
   local BASE_OVERHEAD=1.00
   local SLOPE=0.0001
-  local MAX_OVERHEAD=1.4
+  local MAX_OVERHEAD=1.1
   local eff_overhead=$(awk "BEGIN {o = $BASE_OVERHEAD + $SLOPE * $duration; print (o < $MAX_OVERHEAD ? o : $MAX_OVERHEAD)}")
   echo "📦 Container overhead factor: ${eff_overhead}" >&2
 
@@ -678,9 +761,9 @@ compute_bitrate_from_size() {
 
   # Maximum bitrate clamps (configurable via environment variables)
   # Parse human-readable formats: 4mbps, 50M, 320k, etc.
-  local max_video_raw=${MAX_VIDEO_BITRATE:-5M}
-  local max_audio_raw=${MAX_AUDIO_BITRATE:-320k}
-  local max_total_raw=${MAX_TOTAL_BITRATE:-60M}
+  local max_video_raw=${MAX_VIDEO_BITRATE:-60M}
+  local max_audio_raw=${MAX_AUDIO_BITRATE:-7000k}
+  local max_total_raw=${MAX_TOTAL_BITRATE:-67000M}
 
   # Convert to bits per second
   local MAX_VIDEO_BITRATE=$(parse_bitrate_to_bps "$max_video_raw")
@@ -748,11 +831,16 @@ convert_file() {
     return 1
   fi
 
-  # Predict CRF for target ssim if specified
-  if [[ -n "$target_ssim" && -z "$CRF" ]]; then
-    if ! predict_crf_for_ssim "$infile" "$target_ssim"; then
-      echo "⚠️  CRF prediction failed, falling back to default encoding"
-    fi
+  # --- AUDIO ONLY MODE CHECK ---
+  if [[ $AUDIO_ONLY -eq 1 ]]; then
+      echo "🎵 Audio Only Mode active for $infile"
+  else
+      # Only run VMAF prediction if NOT in audio-only mode
+      if [[ -n "$target_vmaf" && -z "$CRF" ]]; then
+        if ! predict_crf_for_vmaf "$infile" "$target_vmaf"; then
+          echo "⚠️  CRF prediction failed, falling back to default encoding"
+        fi
+      fi
   fi
 
   # Build time selection flags
@@ -762,165 +850,52 @@ convert_file() {
   fi
   if [[ -n "$END_TIME" ]]; then
     if [[ -n "$START_TIME" ]]; then
-      # If start time is specified, use -to for duration
+      # If start time is specified, use -t for duration
       local duration
-      duration=$(awk -v end="$END_TIME" -v start="$START_TIME" 'BEGIN {
-        if (match(end, /:/)) {
-          # Handle HH:MM:SS format
-          split(end, e, ":")
-          split(start, s, ":")
-          end_sec = (e[1] * 3600) + (e[2] * 60) + e[3]
-          start_sec = (s[1] * 3600) + (s[2] * 60) + s[3]
-          print (end_sec - start_sec)
-        } else {
-          # Handle seconds format
-          print (end - start)
-        }
-      }')
+      duration=$(awk -v end="$(time_to_seconds "$END_TIME")" -v start="$(time_to_seconds "$START_TIME")" 'BEGIN { print (end - start) }')
       time_flags+=("-t" "$duration")
     else
-      # If no start time, use -to for end time
       time_flags+=("-to" "$END_TIME")
     fi
   fi
 
-if [[ "$VIDEO_CODEC" == "libx265" ]]; then
-    VBV=""
-    [[ -n "$BITRATE" ]] && VBV="bitrate=${BITRATE}"
-    [[ -n "$MAXRATE" ]] && VBV="${VBV:+$VBV:}vbv-maxrate=${MAXRATE}"
-    [[ -n "$BUFSIZE" ]] && VBV="${VBV:+$VBV:}vbv-bufsize=${BUFSIZE}"
-
-    if [[ "$QUALITY" == "1" ]]; then
-        # High quality settings
-        QUALITY_PARAMS="keyint=2400:min-keyint=2400:cutree=1:psy-rd=1.2:psy-rdoq=1.0:aq-mode=3:aq-strength=1.4:sao=1"
-    else
-        # Basic settings
-        QUALITY_PARAMS=""
-    fi
-
-    PASS1="-x265-params pass=1${VBV:+:$VBV}${QUALITY_PARAMS:+:$QUALITY_PARAMS}"
-    PASS2="-x265-params pass=2${VBV:+:$VBV}${QUALITY_PARAMS:+:$QUALITY_PARAMS}"
-    NORM="-x265-params ${QUALITY_PARAMS}"
-elif [[ "$VIDEO_CODEC" == "libsvtav1" ]]; then
-
-    if [[ "$QUALITY" == "1" ]]; then
-        # High quality AV1 tuning parameters
-        QUALITY_PARAMS="-g 2400 -svtav1-params enable-tf=1:aq-mode=2:scd=0:tune=0:keyint=600s:enable-qm=1:enable-variance-boost=1:variance-boost-strength=4"
-    else
-        # Basic settings
-        QUALITY_PARAMS=""
-    fi
-
-    PASS1="-pass 1 $QUALITY_PARAMS"
-    PASS2="-pass 2 $QUALITY_PARAMS"
-    NORM="$QUALITY_PARAMS"
-elif [[ "$VIDEO_CODEC" == "libx264" ]]; then
-
-    if [[ "$QUALITY" == "1" ]]; then
-        # High quality H.264 tuning + OpenCL acceleration
-        QUALITY_PARAMS="-bf 2 -g 9999 -keyint_min 9999 -sc_threshold 0"
-    else
-        # Basic settings with OpenCL for speed
-        QUALITY_PARAMS=""
-    fi
-
-    PASS1="-pass 1 $QUALITY_PARAMS"
-    PASS2="-pass 2 $QUALITY_PARAMS"
-    NORM="${QUALITY_PARAMS}"
-elif [[ "$VIDEO_CODEC" == "hevc_qsv" ]]; then
-
-    if [[ "$QUALITY" == "1" ]]; then
-        # High quality H.264 tuning + OpenCL acceleration
-        QUALITY_PARAMS="-bf 2 -g 9999 -keyint_min 9999 -sc_threshold 0 -extbrc 1 -look_ahead_depth 100"
-    else
-        # Basic settings with OpenCL for speed
-        QUALITY_PARAMS=""
-    fi
-
-    PASS1="pass=1 $QUALITY_PARAMS"
-    PASS2="pass=2 $QUALITY_PARAMS"
-    NORM="${QUALITY_PARAMS}"
-else
-    PASS1="-pass 1"
-    PASS2="-pass 2"
-    NORM=""
-fi
-
-  # Skip if same codec
-  if [[ $FORCE_ENCODE -eq 0 ]]; then
-    local incodec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$infile")
-    [[ "$incodec" == "${VIDEO_CODEC%%_*}"* ]] && echo "🔹 Skipping $infile ($incodec)" && return
-  fi
-
-  # Determine bitrate if targeting size
-  if [[ -n "$TARGET_SIZE" ]]; then
-    local video_bps=$(compute_bitrate_from_size "$infile")
-    BITRATE="${video_bps}"
-    echo "🎯 Target size $TARGET_SIZE -> video bitrate $(awk -v b="$video_bps" 'BEGIN { printf "%dk", b / 1024 }')"
-  fi
-
-  # Build video flags
+  # --- VIDEO SETTINGS & FLAGS ---
   local vflags=()
-  [[ -n "$PRESET"          ]] && vflags+=("-preset" "$PRESET")
-  [[ -n "$BITRATE"         ]] && vflags+=("-b:v" "$BITRATE")
-  [[ -n "$MAXRATE"         ]] && vflags+=("-maxrate" "$MAXRATE")
-  [[ -n "$BUFSIZE"         ]] && vflags+=("-bufsize" "$BUFSIZE")
-  [[ -n "$CRF"             ]] && vflags+=("-crf" "$CRF")
-  [[ -n "$QSCALE"          ]] && vflags+=("-qscale:v" "$QSCALE")
-  [[ -n "$GLOBAL_QUALITY"  ]] && vflags+=("-global_quality:v" "$GLOBAL_QUALITY")
-  [[ -n "$VIDEO_CODEC"     ]] && vflags+=("-c:v" "$VIDEO_CODEC")
-  [[ -n "$FPS_LIMIT"       ]] && vflags+=("-r" "$FPS_LIMIT")
 
-  # Improved filter chain management - create a filter chain builder
-  local filter_chain=""
+  if [[ $AUDIO_ONLY -eq 1 ]]; then
+      # Disable video entirely
+      vflags+=("-vn")
+  else
+      # Standard Video Processing
+      setup_codec_settings
 
-  # Add resolution scaling filter if requested
-  if [[ -n "$TARGET_HEIGHT" ]]; then
-    filter_chain="scale=-2:${TARGET_HEIGHT}:flags=lanczos,pad=ceil(iw/2)*2:ceil(${TARGET_HEIGHT}/2)*2:(ow-iw)/2:(oh-${TARGET_HEIGHT})/2:black"
-  fi
+      # Skip if same codec (only check if not forcing and not audio only)
+      if [[ $FORCE_ENCODE -eq 0 ]]; then
+        local incodec=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$infile")
+        [[ "$incodec" == "${VIDEO_CODEC%%_*}"* ]] && echo "🔹 Skipping $infile ($incodec)" && return
+      fi
 
-  # Add motion interpolation if requested
-  if [[ -n "$MINTERP" ]]; then
-    local minterp_mode="${MINTERP%%:*}"  # Get part before colon
-    local minterp_fps="${MINTERP##*:}"   # Get part after colon
+      # Determine bitrate if targeting size
+      if [[ -n "$TARGET_SIZE" ]]; then
+        local video_bps=$(compute_bitrate_from_size "$infile")
+        BITRATE="${video_bps}"
+        echo "🎯 Target size $TARGET_SIZE -> video bitrate $(awk -v b="$video_bps" 'BEGIN { printf "%dk", b / 1024 }')"
+      fi
 
-    # Default to 60fps if not specified
-    [[ "$minterp_fps" == "$minterp_mode" ]] && minterp_fps="60"
+      [[ -n "$PRESET"          ]] && vflags+=("-preset" "$PRESET")
+      [[ -n "$BITRATE"         ]] && vflags+=("-b:v" "$BITRATE")
+      [[ -n "$MAXRATE"         ]] && vflags+=("-maxrate" "$MAXRATE")
+      [[ -n "$BUFSIZE"         ]] && vflags+=("-bufsize" "$BUFSIZE")
+      [[ -n "$CRF"             ]] && vflags+=("-crf" "$CRF")
+      [[ -n "$QSCALE"          ]] && vflags+=("-qscale:v" "$QSCALE")
+      [[ -n "$GLOBAL_QUALITY"  ]] && vflags+=("-global_quality:v" "$GLOBAL_QUALITY")
+      [[ -n "$VIDEO_CODEC"     ]] && vflags+=("-c:v" "$VIDEO_CODEC")
+      [[ -n "$FPS_LIMIT"       ]] && vflags+=("-r" "$FPS_LIMIT")
 
-    # Set appropriate minterpolate settings based on mode
-    local mi_settings=""
-    case "${minterp_mode,,}" in
-      film)
-        mi_settings="mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=hexbs:vsbmc=1:mb_size=8:search_param=32:fps=$minterp_fps"
-        ;;
-      anime)
-        mi_settings="mi_mode=mci:mc_mode=aobmc:me_mode=bidir:me=epzs:vsbmc=1:mb_size=16:search_param=24:fps=$minterp_fps"
-        ;;
-      smooth)
-        mi_settings="mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:vsbmc=1:mb_size=16:search_param=32:fps=$minterp_fps"
-        ;;
-      quick)
-        mi_settings="mi_mode=blend:mc_mode=obmc:me=epzs:vsbmc=1:mb_size=16:search_param=32:fps=$minterp_fps"
-        ;;
-      *)
-        # Custom or default
-        mi_settings="mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=tdls:vsbmc=0:mb_size=16:search_param=4:fps=$minterp_fps"
-        ;;
-    esac
-
-    # Add to filter chain, with comma if needed
-    if [[ -n "$filter_chain" ]]; then
-      filter_chain="${filter_chain},minterpolate=$mi_settings"
-    else
-      filter_chain="minterpolate=$mi_settings"
-    fi
-
-    echo "🎞️ Using motion interpolation: $minterp_mode mode to $minterp_fps fps"
-  fi
-
-  # Apply the complete filter chain if not empty
-  if [[ -n "$filter_chain" ]]; then
-    vflags+=("-vf" "$filter_chain")
+      local filter_chain=$(build_filter_chain "$infile")
+      if [[ -n "$filter_chain" ]]; then
+        vflags+=("-vf" "$filter_chain")
+      fi
   fi
 
   # Report time selection if used
@@ -932,39 +907,37 @@ fi
 
   local conversion_success=0
 
-  if [[ $USE_TWOPASS -eq 1 ]]; then
-    # First pass
-    nice -n $nice ffmpeg -hide_banner -nostdin -y "${time_flags[@]}" -i "$infile" "${vflags[@]}" ${PIX:+-pix_fmt "$PIX"} $PASS1 -passlogfile "$passlog" -an $EXTRA_OPTS -f null /dev/null &
+  # Execute FFmpeg (Handle Audio Only vs Video modes)
+  if [[ $AUDIO_ONLY -eq 1 ]]; then
+      # Single pass, no video options
+      nice -n $nice ffmpeg -hide_banner -nostdin -loglevel info "${time_flags[@]}" -i "$infile" "${vflags[@]}" $(audio_flags) $EXTRA_OPTS -y "$outfile" &
+      FFMPEG_PID=$!
+      if wait $FFMPEG_PID; then conversion_success=1; fi
+      FFMPEG_PID=""
+
+  elif [[ $USE_TWOPASS -eq 1 ]]; then
+    # ... (Existing Two Pass Logic) ...
+    nice -n $nice ffmpeg -hide_banner -nostdin -loglevel info -y "${time_flags[@]}" -i "$infile" "${vflags[@]}" ${PIX:+-pix_fmt "$PIX"} $PASS1 -passlogfile "$passlog" -an $EXTRA_OPTS -f null /dev/null &
     FFMPEG_PID=$!
 
     if wait $FFMPEG_PID; then
       FFMPEG_PID=""
-      # Check if interrupted between passes
-      if [[ $INTERRUPTED -eq 1 ]]; then
-        rm -f "${passlog}-0.log" "${passlog}-0.log.mbtree"
-        return 1
-      fi
+      if [[ $INTERRUPTED -eq 1 ]]; then rm -f "${passlog}-0.log" "${passlog}-0.log.mbtree"; return 1; fi
 
-      # Second pass
-      nice -n $nice ffmpeg -hide_banner -nostdin "${time_flags[@]}" -i "$infile" "${vflags[@]}" ${PIX:+-pix_fmt "$PIX"} $PASS2 -passlogfile "$passlog" $(audio_flags) $EXTRA_OPTS -y "$outfile" &
+      nice -n $nice ffmpeg -hide_banner -nostdin -loglevel info "${time_flags[@]}" -i "$infile" "${vflags[@]}" ${PIX:+-pix_fmt "$PIX"} $PASS2 -passlogfile "$passlog" $(audio_flags) $EXTRA_OPTS -y "$outfile" &
       FFMPEG_PID=$!
-
-      if wait $FFMPEG_PID; then
-        conversion_success=1
-      fi
+      if wait $FFMPEG_PID; then conversion_success=1; fi
       FFMPEG_PID=""
     else
       FFMPEG_PID=""
     fi
-
     rm -f "${passlog}-0.log" "${passlog}-0.log.mbtree"
+
   else
+    # ... (Existing Single Pass Video Logic) ...
     nice -n $nice ffmpeg -hide_banner -nostdin -loglevel info "${time_flags[@]}" -i "$infile" "${vflags[@]}" ${PIX:+-pix_fmt "$PIX"} $NORM $(audio_flags) $EXTRA_OPTS -y "$outfile" &
     FFMPEG_PID=$!
-
-    if wait $FFMPEG_PID; then
-      conversion_success=1
-    fi
+    if wait $FFMPEG_PID; then conversion_success=1; fi
     FFMPEG_PID=""
   fi
 
@@ -974,115 +947,13 @@ fi
     if (( DELETE_ORIGINAL )); then
       rm -f "$infile" && echo "🗑 Removed original"
     fi
-    CURRENT_OUTPUT_FILE=""  # Clear the current output file
+    CURRENT_OUTPUT_FILE=""
   else
-    if [[ $INTERRUPTED -eq 1 ]]; then
-      echo "🛑 Conversion interrupted for $infile"
-    else
-      echo "❌ Conversion failed for $infile"
-    fi
-    # Clean up failed output file
+    if [[ $INTERRUPTED -eq 1 ]]; then echo "🛑 Conversion interrupted for $infile"; else echo "❌ Conversion failed for $infile"; fi
     rm -f "$outfile"
     CURRENT_OUTPUT_FILE=""
     return 1
   fi
-}
-
-interpolate() {
-    local infile="$1"
-    local base="$(basename "${infile%.*}")"
-    local outdir="${OUTPUT_DIR:-$(dirname "$infile")}"
-    local outfile="$outdir/${base}interp.${CONTAINER}"
-    local tempdir="/tmp/rife_${$}_$(date +%s)"
-    local inframes="$tempdir/inframes"
-    local outframes="$tempdir/outframes"
-    mkdir -p "$inframes" "$outframes"
-    echo "🎞️ Temp working directory: $tempdir"
-    # Set current output file for cleanup
-    CURRENT_OUTPUT_FILE="$outfile"
-
-    # 1) Probe original FPS
-    local orig_fps target_fps scale_factor
-    orig_fps=$(ffprobe -v error -select_streams v:0 \
-        -show_entries stream=avg_frame_rate \
-        -of default=noprint_wrappers=1:nokey=1 "$infile")
-    orig_fps=$(awk "BEGIN {split(\"$orig_fps\",f,\"/\"); print f[1]/f[2]}")
-
-    # Interpolation is always 2x
-    target_fps=$(awk "BEGIN {print $orig_fps * 2}")
-    scale_factor=$(awk "BEGIN {printf \"%.6f\", $target_fps / $orig_fps}")
-
-    echo "🎯 Converting: ${orig_fps}fps → ${target_fps}fps (${scale_factor}x interpolation)"
-
-    # 3) Extract frames
-    echo "📦 Extracting frames…"
-    nice -n "${nice:-0}" ffmpeg -hide_banner -nostdin -loglevel info \
-        -i "$infile" -f image2 \
-        "$inframes/frame_%08d.png"
-
-    # Count extracted frames
-    local num_in=$(find "$inframes" -maxdepth 1 -name "frame_*.png" | wc -l)
-    echo "🔍 Extracted $num_in frames"
-    if [ "$num_in" -eq 0 ]; then
-        echo "❌ No frames were extracted!"
-        [ -z "$DEBUG" ] || echo "Leaving temp dir: $tempdir"
-        [ -z "$DEBUG" ] && rm -rf "$tempdir"
-        return 1
-    fi
-
-    threads=$(nproc)
-
-    # 4) Run RIFE interpolation
-    echo "🚀 Running RIFE interpolation…"
-    rife-ncnn-vulkan -m rife-v4.6 -i "$inframes" -o "$outframes" -f "frame_%08d.png" -g 0 -j $threads:$threads:$threads
-
-    # Count RIFE output
-    local num_out=$(find "$outframes" \( -path "$outframes/*.png" -o -path "$outframes/rife_out/*.png" \) | wc -l)
-    echo "🔍 RIFE produced $num_out frames"
-    if [ "$num_out" -eq 0 ]; then
-        echo "❌ RIFE didn't produce any frames!"
-        [ -z "$DEBUG" ] || echo "Leaving temp dir: $tempdir"
-        [ -z "$DEBUG" ] && rm -rf "$tempdir"
-        return 1
-    fi
-
-    # 5) Find the right output directory
-    local png_dir
-    if [ -d "$outframes/rife_out" ] && [ "$(find "$outframes/rife_out" -maxdepth 1 -name '*.png' | wc -l)" -gt 0 ]; then
-        png_dir="$outframes/rife_out"
-    else
-        png_dir="$outframes"
-    fi
-    echo "📁 Using frames from: $png_dir"
-
-    # 6) Encode at target FPS - Fixed command structure
-    echo "🎬 Encoding at ${target_fps}fps…"
-    nice -n "${nice:-0}" ffmpeg -hide_banner -nostdin -loglevel info \
-        -framerate "$target_fps" \
-        -i "$png_dir/frame_%08d.png" \
-        -i "$infile" \
-        -map 0:v -map 1:a? \
-        ${PIX:+-pix_fmt "$PIX"} \
-        -c:v "$VIDEO_CODEC" \
-        $(audio_flags) \
-        $EXTRA_OPTS \
-        -y "$outfile" &
-    FFMPEG_PID=$!
-
-    if wait $FFMPEG_PID; then
-        echo "✅ $outfile"
-        FFMPEG_PID=""
-        CURRENT_OUTPUT_FILE=""
-    else
-        echo "❌ Interpolation failed for $infile"
-        FFMPEG_PID=""
-        rm -f "$outfile"
-        CURRENT_OUTPUT_FILE=""
-        rm -rf "$tempdir"
-        return 1
-    fi
-
-    rm -rf "$tempdir"
 }
 
 # Dispatch
@@ -1092,7 +963,7 @@ case "$MODE" in
     convert_file "$TARGET"
     ;;
 
-  folder)
+folder)
   [[ -d "$TARGET" ]] || { echo "❗ Directory not found: $TARGET"; exit 1; }
 
   # Build the find expression for your extensions
@@ -1102,16 +973,11 @@ case "$MODE" in
   done
   unset 'find_expr[${#find_expr[@]}-1]'
 
-  # Collect all matching files into an array
-  mapfile -d '' files < <(
-    find "$TARGET" -type f \( "${find_expr[@]}" \) -print0
-  )
+  mapfile -d '' files < <(find "$TARGET" -type f \( "${find_expr[@]}" \) -print0)
 
-  # Filter out files that already have the target suffix
   filtered_files=()
   for file in "${files[@]}"; do
     base="$(basename "${file%.*}")"
-    # Skip if filename already ends with the target suffix
     if [[ "$base" == *"$SUFFIX" ]]; then
       echo "🔹 Skipping already processed file: $(basename "$file")"
       continue
@@ -1121,11 +987,12 @@ case "$MODE" in
 
   echo "📁 Found ${#filtered_files[@]} files to process (${#files[@]} total, $((${#files[@]} - ${#filtered_files[@]})) already processed)"
 
-  # Process each filtered file
+  # Store the initial CRF provided by CLI (if any)
+  INITIAL_CLI_CRF="$CRF"
+
   for i in "${!filtered_files[@]}"; do
     infile="${filtered_files[i]}"
 
-    # Check if we've been interrupted
     if [[ $INTERRUPTED -eq 1 ]]; then
       echo "🛑 Stopping folder processing due to interruption"
       break
@@ -1133,24 +1000,28 @@ case "$MODE" in
 
     echo "📊 Processing file $((i+1))/${#filtered_files[@]}: $(basename "$infile")"
 
-    # Run conversion
+    # --- VMAF RECALCULATION LOGIC ---
+    # If RECALC_VMAF is ON (1), we force CRF to be empty so convert_file triggers prediction.
+    # If RECALC_VMAF is OFF (0), we leave CRF alone.
+    #   - If it was set by CLI, it stays.
+    #   - If it was set by the first file's prediction, it stays (Predict Once behavior).
+    if [[ $RECALC_VMAF -eq 1 ]]; then
+       # Reset to CLI default (usually empty) to force re-prediction
+       CRF="$INITIAL_CLI_CRF"
+       if [[ -n "$target_vmaf" ]]; then
+          echo "🔄 Enforcing VMAF recalculation for this file..."
+       fi
+    fi
+
     if convert_file "$infile"; then
-      # Success - compute expected output path to verify
       base="$(basename "${infile%.*}")"
       outdir="${OUTPUT_DIR:-$(dirname "$infile")}"
       expected="$outdir/${base}${SUFFIX}.${CONTAINER}"
-
       if [[ ! -s "$expected" ]]; then
         echo "⚠ Warning: Expected output not found for: $infile"
       fi
     else
-      # Failure or interruption
-      if [[ $INTERRUPTED -eq 1 ]]; then
-        echo "🛑 Stopping due to interruption"
-        break
-      else
-        echo "⚠ Failed to process: $infile"
-      fi
+      if [[ $INTERRUPTED -eq 1 ]]; then break; else echo "⚠ Failed to process: $infile"; fi
     fi
   done
 
@@ -1162,10 +1033,7 @@ case "$MODE" in
   fi
   ;;
 
-  interpolate)
-    [[ -f "$TARGET" ]] || { echo "❗ File not found: $TARGET"; exit 1; }
-    interpolate "$TARGET"
-    ;;
+
 
   *)
     echo "❗ Unknown mode: $MODE"
