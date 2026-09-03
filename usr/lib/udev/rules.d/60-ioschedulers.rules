@@ -1,11 +1,13 @@
-# HDD
-ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/rotational}=="1", \
-    ATTR{queue/scheduler}="adios"
+# HDD — bfq with tuned slice_idle for sequential stream protection
+ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", \
+    ATTR{queue/scheduler}="bfq"
+ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", \
+    ATTR{queue/iosched/slice_idle}="20"
 
-# SSD
+# SSD (SATA/eMMC) — mq-deadline, low overhead, no seek cost
 ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", \
-    ATTR{queue/scheduler}="adios"
+    ATTR{queue/scheduler}="mq-deadline"
 
-# NVMe SSD
+# NVMe — none, device manages its own queues internally
 ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/rotational}=="0", \
-    ATTR{queue/scheduler}="adios"
+    ATTR{queue/scheduler}="none"
