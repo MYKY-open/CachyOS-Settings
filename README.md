@@ -47,6 +47,7 @@ Configurations for temporary file cleanup and Transparent Huge Page (THP) behavi
 
 ### 🌐 Network & Modules
 * **NetworkManager DNS**: Uses `systemd-resolved` for DNS resolution.
+* **Encrypted DNS (DoT)**: Configures Quad9 DNS-over-TLS (`DNSOverTLS=yes`) via `systemd-resolved` with certificate validation.
 * **NTSync Module**: Loads the `ntsync` kernel module at boot.
 
 ### 🔊 Audio & Debugging
@@ -68,4 +69,6 @@ Bash and Lua scripts for system diagnostics, optimization, and administration.
 * **`pci-latency`**: Adjusts PCI latency timers for audio and other devices (sets sound cards to 80 cycles). (Requires root)
 * **`sbctl-batch-sign`**: Helps batch sign files for Secure Boot, excluding common Microsoft/Windows EFI, .mui, .dll, and grub files. (Requires root, incompatible with Limine)
 * **`topmem`**: A Lua script to display top processes by memory consumption (RSS, Swap, KSM profit), with sorting options. (Requires `lua-luv`)
+* **`myky-keymap`**: TUI utility to configure or synchronize keyboard layouts (US, Czech QWERTZ, Czech QWERTY) across TTY virtual consoles, SDDM display manager, and LUKS boot initramfs. (Requires root)
+* **`myky-logging`**: TUI and CLI switch to toggle between RAM-only (volatile, 0 disk writes), Silent (storage disabled), and Persistent logging modes, plus journal vacuuming. (Requires root)
 * **`zink-run`**: Wrapper to run OpenGL applications using the Zink Gallium driver.
