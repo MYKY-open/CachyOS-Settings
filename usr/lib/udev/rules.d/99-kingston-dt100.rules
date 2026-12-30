@@ -1,6 +1,8 @@
-# Kingston DataTraveler 100 G3 0951:1666 — Phison QLC BOT: no seek, no bfq
-ACTION=="add|change", SUBSYSTEM=="block", ATTRS{idVendor}=="0951", ATTRS{idProduct}=="1666", ATTR{queue/rotational}="0", ATTR{queue/add_random}="0", ATTR{queue/scheduler}="none", ATTR{queue/nr_requests}="64", ATTR{queue/read_ahead_kb}="256"
+# Kingston DataTraveler 100 G3 0951:1666 — Phison QLC BOT: no seek penalty,
+# mq-deadline, 64 KB readahead (the omni-boot hook default; the stick's own
+# tune script can still push it to 256 for llama.cpp page faults)
+ACTION=="add|change", SUBSYSTEM=="block", ATTRS{idVendor}=="0951", ATTRS{idProduct}=="1666", ATTR{queue/rotational}="0", ATTR{queue/add_random}="0", ATTR{queue/scheduler}="mq-deadline", ATTR{queue/nr_requests}="64", ATTR{queue/read_ahead_kb}="64"
 # try bigger transfers; ignored if driver locks it
 ACTION=="add|change", SUBSYSTEM=="block", ATTRS{idVendor}=="0951", ATTRS{idProduct}=="1666", ATTR{queue/max_sectors_kb}="1024"
 # the f2fs filesystem lives on this LUKS dm node: its bdi readahead is what page faults use
-ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="dm-*", ENV{DM_NAME}=="luks-0f9a5b57-a731-4893-9f86-e2ebe2e65e89", ATTR{queue/read_ahead_kb}="256"
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="dm-*", ENV{DM_NAME}=="luks-0f9a5b57-a731-4893-9f86-e2ebe2e65e89", ATTR{queue/read_ahead_kb}="64"
