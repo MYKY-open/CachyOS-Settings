@@ -1,0 +1,7 @@
+# Kingston DataTraveler 100 G3 (0951:1666) is flash but reports rotational=1.
+# This file only marks the device non-rotational; the generic rules in
+# 60-ioschedulers.rules (mq-deadline + 64 KB readahead) then handle it like
+# any other flash device. Keeps a number < 60 so it runs earlier in the same
+# uevent and the rotational match in 60-ioschedulers.rules sees the new value.
+ACTION=="add|change", SUBSYSTEM=="block", ATTRS{idVendor}=="0951", ATTRS{idProduct}=="1666", \
+    ATTR{queue/rotational}="0"

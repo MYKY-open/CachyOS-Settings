@@ -4,10 +4,20 @@ ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", \
 ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", \
     ATTR{queue/iosched/slice_idle}="20"
 
-# SSD (SATA/eMMC) — mq-deadline, low overhead, no seek cost
-ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", \
-    ATTR{queue/scheduler}="mq-deadline"
+# Family default for everything non-rotational: mq-deadline + 64 KB readahead.
+# (sd = SATA/USB sticks reported non-rotational, vd = virtio, mmc = eMMC/SD)
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="sd[a-z]*|vd[a-z]*|mmcblk[0-9]*", \
+    ATTR{queue/rotational}=="0", \
+    ATTR{queue/scheduler}="mq-deadline", ATTR{queue/read_ahead_kb}="64"
 
-# NVMe — none, device manages its own queues internally
-ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/rotational}=="0", \
-    ATTR{queue/scheduler}="none"
+# NVMe — same family default (kernel default would be none / larger readahead)
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme[0-9]*", \
+    ATTR{queue/rotational}=="0", \
+    ATTR{queue/scheduler}="mq-deadline", ATTR{queue/read_ahead_kb}="64"
+
+# Stacked/virtual devices (dm-crypt, md, loop) have no elevator of their own;
+# their queue has no scheduler to set, but its bdi readahead is what file
+# reads on a filesystem mounted there actually use.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="dm-*|md*|loop*", \
+    ATTR{queue/rotational}=="0", \
+    ATTR{queue/read_ahead_kb}="64"
