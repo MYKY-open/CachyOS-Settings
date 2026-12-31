@@ -45,6 +45,11 @@ AUTOUPDATE_TIMER_NAME="mykyos-autoupdate.timer"
 AUTOUPDATE_SERVICE_NAME="mykyos-autoupdate.service"
 SWAPFILE_DEFAULT="${MYKYOS_SWAPFILE:-/swapfile}"
 FSTAB="${MYKYOS_FSTAB:-/etc/fstab}"
+ZRAM_CONF_ETC="${MYKYOS_ZRAM_CONF_ETC:-/etc/systemd/zram-generator.conf}"
+ZRAM_CONF_LIB="${MYKYOS_ZRAM_CONF_LIB:-/usr/lib/systemd/zram-generator.conf}"
+ZSWAP_ENABLE_FILE="${MYKYOS_ZSWAP_ENABLE_FILE:-/sys/module/zswap/parameters/enabled}"
+SWAPPINESS_FILE="${MYKYOS_SWAPPINESS_FILE:-/proc/sys/vm/swappiness}"
+SWAPPINESS_SRC="${MYKYOS_SWAPPINESS_SRC:-/etc/sysctl.d/99-performance.conf}"
 
 # Preset layouts offered in the TUI. The CLI accepts any layout/variant known
 # to localectl (or any console keymap known to kbd).
@@ -1162,6 +1167,11 @@ Usage: mykyos swap [action]
 
 btrfs swapfiles are created nodatacow (chattr +C, uncompressed); ext4/xfs/btrfs
 use fallocate and fall back to a zero-filled file if swapon rejects it.
+
+Creating a swap switches the machine to zswap mode: zram (zram-generator
+config + active zram device) is disabled and zswap is enabled, swappiness
+goes back to the configured value. Removing the last swap restores zram if it
+was disabled by us.
 EOF
 }
 
@@ -1217,6 +1227,65 @@ swap_status() {
     printf 'Swappiness     : %s\n' "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")"
 }
 
+# --- zram <-> zswap switching ------------------------------------------------
+# no swap: zram (zram-generator). swap present: zswap (RAM cache in front of
+# the disk swap) - zram off, zswap on, swappiness back to the configured value.
+swap_restore_swappiness() {
+    local val="" f="$SWAPPINESS_SRC"
+    if [[ -r "$f" ]]; then
+        val=$(sed -n 's/^[[:space:]]*vm\.swappiness[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$f" | tail -n1)
+    fi
+    [[ -n "$val" ]] || val=100
+    if [[ -w "$SWAPPINESS_FILE" ]]; then
+        echo "$val" > "$SWAPPINESS_FILE" 2>/dev/null || true
+    fi
+}
+
+swap_switch_to_zswap() {
+    local z name c changed=0
+    for z in /sys/block/zram*; do
+        [[ -d "$z" ]] || continue
+        name=$(basename "$z")
+        if ! systemctl stop "systemd-zram-setup@${name}.service" >/dev/null 2>&1; then
+            swapoff "/dev/$name" >/dev/null 2>&1 || true
+        fi
+        info "zram disabled: $name"
+        changed=1
+    done
+    for c in "$ZRAM_CONF_ETC" "$ZRAM_CONF_LIB"; do
+        if [[ -f "$c" ]] && grep -q '^[[:space:]]*\[zram' "$c" 2>/dev/null; then
+            mv -f "$c" "${c}.disabled-by-mykyos"
+            info "zram config disabled: $c -> .disabled-by-mykyos"
+            changed=1
+        fi
+    done
+    if [[ -w "$ZSWAP_ENABLE_FILE" ]]; then
+        echo Y > "$ZSWAP_ENABLE_FILE" 2>/dev/null || true
+    fi
+    swap_restore_swappiness
+    if (( changed )); then
+        ok "switched to zswap mode (zram off, zswap on, swappiness $(cat "$SWAPPINESS_FILE" 2>/dev/null || echo '?'))"
+    fi
+}
+
+swap_switch_to_zram() {
+    local c restored=0
+    # still some swap left? then zswap mode stays
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -q .; then return 0; fi
+    for c in "$ZRAM_CONF_ETC" "$ZRAM_CONF_LIB"; do
+        if [[ -f "${c}.disabled-by-mykyos" ]]; then
+            mv -f "${c}.disabled-by-mykyos" "$c"
+            info "zram config restored: $c"
+            restored=1
+        fi
+    done
+    if (( restored )); then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl start systemd-zram-setup@zram0.service >/dev/null 2>&1 || true
+        ok "no swap left - back to zram mode"
+    fi
+}
+
 swap_create_cmd() { # [size] [file]
     local size="${1:-auto}" file="${2:-$SWAPFILE_DEFAULT}" mb fstype dir
     mb=$(swap_size_mb "$size") || { die "invalid size '$size' (auto, e.g. 512M or 4G)"; return 1; }
@@ -1258,6 +1327,8 @@ swap_create_cmd() { # [size] [file]
     fi
     swap_fstab_add "$file"
     ok "Swapfile active: $file (${mb}MB), added to $FSTAB"
+    # a swap exists now -> zswap mode (zram off, zswap on)
+    swap_switch_to_zswap
 }
 
 swap_remove_cmd() { # [file]
@@ -1273,6 +1344,7 @@ swap_remove_cmd() { # [file]
     swap_fstab_remove "$file"
     rm -f "$file" || { die "could not delete $file"; return 1; }
     ok "Swapfile removed: $file"
+    swap_switch_to_zram
 }
 
 swap_menu() {
