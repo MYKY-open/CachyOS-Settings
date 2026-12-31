@@ -43,6 +43,8 @@ AUTOUPDATE_SCRIPT="${MYKYOS_AUTOUPDATE_SCRIPT:-/usr/local/bin/mykyos-autoupdate}
 AUTOUPDATE_SETTINGS="${MYKYOS_AUTOUPDATE_SETTINGS:-/etc/mykyos/autoupdate.conf}"
 AUTOUPDATE_TIMER_NAME="mykyos-autoupdate.timer"
 AUTOUPDATE_SERVICE_NAME="mykyos-autoupdate.service"
+SWAPFILE_DEFAULT="${MYKYOS_SWAPFILE:-/swapfile}"
+FSTAB="${MYKYOS_FSTAB:-/etc/fstab}"
 
 # Preset layouts offered in the TUI. The CLI accepts any layout/variant known
 # to localectl (or any console keymap known to kbd).
@@ -1146,6 +1148,172 @@ cmd_update() {
 }
 
 # =============================================================================
+# Swap: status + swapfile creator (zram / zswap aware)
+# =============================================================================
+swap_usage() {
+    cat <<'EOF'
+Usage: mykyos swap [action]
+
+  status                  active swaps, zram/zswap state, swappiness
+  create [size] [file]    create + activate a swapfile and add it to fstab
+                          size: auto (default, half of RAM) | <N>M | <N>G
+                          file: default /swapfile
+  remove [file]           swapoff + remove fstab entry + delete the file
+
+btrfs swapfiles are created nodatacow (chattr +C, uncompressed); ext4/xfs/btrfs
+use fallocate and fall back to a zero-filled file if swapon rejects it.
+EOF
+}
+
+swap_default_mb() {
+    local meminfo="${MYKYOS_MEMINFO:-/proc/meminfo}" kb
+    kb=$(awk '/^MemTotal:/ { print $2 }' "$meminfo" 2>/dev/null || true)
+    [[ -n "$kb" ]] || kb=0
+    printf '%s\n' "$(( (kb / 1024) / 2 ))"
+}
+
+swap_size_mb() { # <auto|NM|NG> -> MB int; rc 1 if invalid
+    local spec="${1:-auto}" n
+    case "$spec" in
+        auto) swap_default_mb ;;
+        *[Gg]) n="${spec%[Gg]}"; [[ "$n" =~ ^[0-9]+$ ]] || return 1; printf '%s\n' "$(( n * 1024 ))" ;;
+        *[Mm]) n="${spec%[Mm]}"; [[ "$n" =~ ^[0-9]+$ ]] || return 1; printf '%s\n' "$n" ;;
+        *) return 1 ;;
+    esac
+}
+
+swap_fstab_has() { # <file>
+    awk -v f="$1" '$1 == f { found=1 } END { exit !found }' "$FSTAB" 2>/dev/null
+}
+
+swap_fstab_add() { # <file>
+    local f="$1"
+    swap_fstab_has "$f" && return 0
+    printf '%s none swap defaults 0 0\n' "$f" >> "$FSTAB"
+}
+
+swap_fstab_remove() { # <file>
+    local f="$1" tmp
+    [[ -r "$FSTAB" ]] || return 0
+    tmp=$(mktemp)
+    awk -v f="$f" '$1 != f' "$FSTAB" > "$tmp" && cat "$tmp" > "$FSTAB"
+    rm -f "$tmp"
+}
+
+swap_status() {
+    local sw z zram="" zswap="unavailable"
+    sw=$(swapon --show=NAME,SIZE,TYPE --noheadings 2>/dev/null | sed 's/^/    /')
+    [[ -n "$sw" ]] || sw="    (none)"
+    for z in /sys/block/zram*; do
+        [[ -d "$z" ]] && zram+="$(basename "$z") "
+    done
+    [[ -n "$zram" ]] || zram="none"
+    if [[ -r /sys/module/zswap/parameters/enabled ]]; then
+        zswap=$(cat /sys/module/zswap/parameters/enabled 2>/dev/null || echo "?")
+    fi
+    printf 'Active swaps   :\n%s\n' "$sw"
+    printf 'Zram devices   : %s\n' "$zram"
+    printf 'Zswap          : %s\n' "$zswap"
+    printf 'Swappiness     : %s\n' "$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")"
+}
+
+swap_create_cmd() { # [size] [file]
+    local size="${1:-auto}" file="${2:-$SWAPFILE_DEFAULT}" mb fstype dir
+    mb=$(swap_size_mb "$size") || { die "invalid size '$size' (auto, e.g. 512M or 4G)"; return 1; }
+    [[ "${mb:-0}" -gt 0 ]] || { die "could not determine swapfile size"; return 1; }
+    file=$(cleanup_resolve_path "$file") || { die "swapfile path must be absolute: $file"; return 1; }
+    [[ "$file" != "/" ]] || { die "bad swapfile path: /"; return 1; }
+    if [[ -e "$file" ]]; then
+        die "$file already exists - remove it first (mykyos swap remove $file)"
+        return 1
+    fi
+    dir=$(dirname "$file")
+    [[ -d "$dir" ]] || { die "directory does not exist: $dir"; return 1; }
+    fstype=$(stat -f -c %T "$dir" 2>/dev/null || echo unknown)
+
+    # btrfs: swapfile must be nodatacow + uncompressed -> chattr +C before writing
+    if [[ "$fstype" == btrfs ]]; then
+        : > "$file"
+        chattr +C "$file" 2>/dev/null || true
+    fi
+    case "$fstype" in
+        ext2/ext3|ext4|xfs|btrfs)
+            fallocate -l "${mb}M" "$file" 2>/dev/null || dd if=/dev/zero of="$file" bs=1M count="$mb" status=none
+            ;;
+        *)
+            dd if=/dev/zero of="$file" bs=1M count="$mb" status=none
+            ;;
+    esac
+    chmod 600 "$file"
+    mkswap "$file" >/dev/null || { rm -f "$file"; die "mkswap failed on $file"; return 1; }
+    if ! swapon "$file" 2>/dev/null; then
+        # fallocate/hole or nodatacow quirk: rewrite fully with zeroes once
+        if [[ "$fstype" == btrfs ]]; then
+            rm -f "$file"; : > "$file"; chattr +C "$file" 2>/dev/null || true
+        fi
+        dd if=/dev/zero of="$file" bs=1M count="$mb" status=none
+        chmod 600 "$file"
+        mkswap "$file" >/dev/null || { die "mkswap failed on $file"; return 1; }
+        swapon "$file" || { die "swapon failed on $file"; return 1; }
+    fi
+    swap_fstab_add "$file"
+    ok "Swapfile active: $file (${mb}MB), added to $FSTAB"
+}
+
+swap_remove_cmd() { # [file]
+    local file="${1:-$SWAPFILE_DEFAULT}"
+    file=$(cleanup_resolve_path "$file") || { die "bad swapfile path: $file"; return 1; }
+    if [[ ! -e "$file" ]] && ! swap_fstab_has "$file"; then
+        die "no such swapfile: $file"
+        return 1
+    fi
+    if swapon --show=NAME --noheadings 2>/dev/null | awk -v f="$file" '$1 == f { found=1 } END { exit !found }'; then
+        swapoff "$file" || { die "swapoff failed for $file (still in use?)"; return 1; }
+    fi
+    swap_fstab_remove "$file"
+    rm -f "$file" || { die "could not delete $file"; return 1; }
+    ok "Swapfile removed: $file"
+}
+
+swap_menu() {
+    require_root swap menu
+    while true; do
+        tui_menu "MykyOS Swap" "Swappiness: $(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")" \
+            "status" "Show active swaps, zram and zswap state" \
+            "create" "Create a swapfile (default: half of RAM -> /swapfile)" \
+            "remove" "Remove a swapfile" \
+            "back"   "Back" || return 0
+        case "$TUI_RESULT" in
+            back) return 0 ;;
+            status) tui_msg "Swap status" "$(swap_status)" ;;
+            create)
+                tui_input "Swapfile size" "Size (auto = half of RAM, or e.g. 512M, 4G):" "auto" || continue
+                local sz="$TUI_RESULT"
+                tui_input "Swapfile path" "Swapfile path:" "$SWAPFILE_DEFAULT" || continue
+                swap_create_cmd "$sz" "$TUI_RESULT" || warn "swapfile not created"
+                ;;
+            remove)
+                tui_input "Remove swapfile" "Swapfile path:" "$SWAPFILE_DEFAULT" || continue
+                swap_remove_cmd "$TUI_RESULT" || warn "swapfile not removed"
+                ;;
+        esac
+    done
+}
+
+cmd_swap() {
+    local sub="menu"
+    if [[ $# -gt 0 ]]; then sub="$1"; shift; fi
+    case "$sub" in
+        menu)   swap_menu ;;
+        status) swap_status ;;
+        create) require_root; swap_create_cmd "${1:-auto}" "${2:-}" ;;
+        remove) require_root; swap_remove_cmd "${1:-}" ;;
+        -h|--help|help) swap_usage ;;
+        *) die "unknown swap action '$sub' (see: mykyos swap --help)" ;;
+    esac
+}
+
+# =============================================================================
 # Installer fetch/run (replaces the old 2-line git-clone stub)
 # =============================================================================
 installer_usage() {
@@ -1231,6 +1399,7 @@ main_menu() {
             "logging" "Logging mode (RAM / silent / persistent / vacuum)" \
             "cleanup" "Cache / Downloads age cleanup (tmpfiles)" \
             "update"  "System updates + optional autoupdate timer" \
+            "swap"    "Swap status + swapfile creator (zram/zswap aware)" \
             "status"  "Show full status" \
             "install" "Fetch and run mykyosinstaller" \
             "exit"    "Exit" || return 0
@@ -1239,6 +1408,7 @@ main_menu() {
             logging) cmd_logging_menu ;;
             cleanup) cleanup_menu ;;
             update)  update_menu ;;
+            swap)    swap_menu ;;
             status)  status_all; tui_msg "Status" "$(status_all)" ;;
             install) cmd_install run || warn "installer step failed" ;;
             exit|*)  return 0 ;;
@@ -1258,6 +1428,7 @@ Commands:
   logging       journal logging modes  (mykyos logging --help)
   cleanup       cache / Downloads age cleanup, custom folders (mykyos cleanup --help)
   update        run updates / autoupdate timer with frequency (mykyos update --help)
+  swap          swap status + swapfile creator (mykyos swap --help)
   install       fetch and run mykyosinstaller
   version       print version
   help          this text
@@ -1277,6 +1448,7 @@ dispatch_mykyos() {
         logging)        cmd_logging "$@" ;;
         cleanup)        cmd_cleanup "$@" ;;
         update)         cmd_update "$@" ;;
+        swap)           cmd_swap "$@" ;;
         install)        cmd_install "$@" ;;
         -V|--version|version) echo "mykyos $VERSION" ;;
         -h|--help|help) usage ;;
