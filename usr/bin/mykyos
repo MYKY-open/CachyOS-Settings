@@ -1106,8 +1106,13 @@ update_status() {
     local freq aur state next
     freq=$(update_frequency)
     aur=$(update_aur_user)
-    state=$(systemctl is-enabled "$AUTOUPDATE_TIMER_NAME" 2>/dev/null || echo unknown)
-    next=$(systemctl show -p NextElapseUSecRealtime --value "$AUTOUPDATE_TIMER_NAME" 2>/dev/null || true)
+    if [[ -e "$AUTOUPDATE_DIR/$AUTOUPDATE_TIMER_NAME" ]]; then
+        state=$(systemctl is-enabled "$AUTOUPDATE_TIMER_NAME" 2>/dev/null | head -n1 || true)
+        [[ -n "$state" ]] || state="unknown"
+    else
+        state="not installed"
+    fi
+    next=$(systemctl show -p NextElapseUSecRealtime --value "$AUTOUPDATE_TIMER_NAME" 2>/dev/null | head -n1 || true)
     printf 'Autoupdate    : %s (timer: %s%s)\n' "$freq" "$state" "${next:+, next: $next}"
     printf 'Timer unit    : %s/%s\n' "$AUTOUPDATE_DIR" "$AUTOUPDATE_TIMER_NAME"
     printf 'AUR updater   : %s\n' "${aur:-off}"
