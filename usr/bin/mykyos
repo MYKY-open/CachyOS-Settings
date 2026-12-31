@@ -32,6 +32,12 @@ INSTALLER_DIR_NAME="mykyosinstaller"
 MKINITCPIO_CONF="${MYKYOS_MKINITCPIO_CONF:-/etc/mkinitcpio.conf}"
 MKINITCPIO_CONFD="${MYKYOS_MKINITCPIO_CONFD:-/etc/mkinitcpio.conf.d}"
 MKINITCPIO_LOG="${MYKYOS_MKINITCPIO_LOG:-/tmp/mkinitcpio_keymap.log}"
+CLEANUP_TMPFILES_DIR="${MYKYOS_TMPFILES_DIR:-/etc/tmpfiles.d}"
+CLEANUP_CONF="$CLEANUP_TMPFILES_DIR/mykyos-cleanup.conf"
+CLEANUP_DISABLED="${CLEANUP_CONF}.disabled"
+CLEANUP_SETTINGS_DIR="${MYKYOS_SETTINGS_DIR:-/etc/mykyos}"
+CLEANUP_SETTINGS="$CLEANUP_SETTINGS_DIR/cleanup.conf"
+CLEANUP_DEFAULT_AGE="7d"
 
 # Preset layouts offered in the TUI. The CLI accepts any layout/variant known
 # to localectl (or any console keymap known to kbd).
@@ -607,6 +613,335 @@ cmd_logging() {
 }
 
 # =============================================================================
+# Cleanup - age-based tmpfiles pruning of cache / downloads folders
+# =============================================================================
+cleanup_usage() {
+    cat <<'EOF'
+Usage: mykyos cleanup [action]
+
+  (no action)          interactive cleanup menu
+  status               managed folders, ages, sizes, daily timer state
+  run [path...]        prune now (all managed folders, or only the given ones)
+  set-age <age>        set the default age (e.g. 7d, 30d, 2w) for every folder
+  add <path> [age]     add a folder to the age cleanup (created if missing)
+  add-downloads [age]  quick-add the user's ~/Downloads folder
+  remove <path>        drop a folder from the cleanup
+  disable | enable     turn the managed cleanup off / back on
+
+Ages are systemd tmpfiles time spans (12h, 7d, 2w...). Rules live in
+<tmpfiles.d>/mykyos-cleanup.conf and are applied daily by
+systemd-tmpfiles-clean.timer (active by default on Arch).
+EOF
+}
+
+cleanup_conf_path() {
+    # active file if present, else the disabled one (edits go where it lives)
+    if [[ -e "$CLEANUP_CONF" ]]; then printf '%s\n' "$CLEANUP_CONF"
+    elif [[ -e "$CLEANUP_DISABLED" ]]; then printf '%s\n' "$CLEANUP_DISABLED"
+    else printf '%s\n' "$CLEANUP_CONF"; fi
+}
+
+cleanup_user_home() {
+    local h=""
+    if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        h=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+    fi
+    [[ -n "$h" ]] || h="$HOME"
+    printf '%s\n' "$h"
+}
+
+cleanup_resolve_path() {
+    local p="$1" home
+    home=$(cleanup_user_home)
+    case "$p" in
+        "~")   p="$home" ;;
+        "~/"*) p="$home/${p#\~/}" ;;
+    esac
+    p="${p%/}"
+    [[ -n "$p" && "$p" == /* ]] || return 1
+    printf '%s\n' "$p"
+}
+
+cleanup_valid_age() {
+    [[ "${1:-}" =~ ^[0-9]+[a-zA-Z]*$ ]]
+}
+
+cleanup_settings_age() {
+    local a=""
+    if [[ -r "$CLEANUP_SETTINGS" ]]; then
+        a=$(sed -n 's/^[[:space:]]*AGE=//p' "$CLEANUP_SETTINGS" | tail -n1)
+    fi
+    [[ -n "$a" ]] || a="$CLEANUP_DEFAULT_AGE"
+    printf '%s\n' "$a"
+}
+
+cleanup_write_settings() { # <age>
+    mkdir -p "$CLEANUP_SETTINGS_DIR"
+    printf '# mykyos cleanup settings\nAGE=%s\n' "$1" > "$CLEANUP_SETTINGS"
+}
+
+# "path|age" lines from the managed tmpfiles file
+cleanup_entries() {
+    local f
+    f=$(cleanup_conf_path)
+    [[ -r "$f" ]] || return 0
+    awk '$1 == "e" && NF >= 6 { print $2 "|" $6 }' "$f"
+}
+
+cleanup_write_entries() { # <file> [path|age ...]
+    local f="$1"; shift
+    mkdir -p "$(dirname "$f")"
+    {
+        echo "# Managed by mykyos cleanup: age-based pruning of cache folders."
+        echo "# Daily via systemd-tmpfiles-clean.timer; edit with: mykyos cleanup"
+        local line
+        for line in "$@"; do
+            printf 'e %s - - - %s\n' "${line%%|*}" "${line#*|}"
+        done
+    } > "$f"
+}
+
+cleanup_summary() {
+    local n=0 state="enabled"
+    n=$(cleanup_entries | grep -c . 2>/dev/null || true)
+    if [[ ! -e "$CLEANUP_CONF" && -e "$CLEANUP_DISABLED" ]]; then state="DISABLED"; fi
+    printf '%s folder(s), default age %s, cleanup %s\n' "${n:-0}" "$(cleanup_settings_age)" "$state"
+}
+
+cleanup_status() {
+    local f="" path age size
+    if [[ -e "$CLEANUP_CONF" ]]; then f="$CLEANUP_CONF"
+    elif [[ -e "$CLEANUP_DISABLED" ]]; then f="$CLEANUP_DISABLED"; fi
+    printf 'Cleanup state : %s\n' "$(cleanup_summary)"
+    printf 'Config file   : %s\n' "${f:-(none)}"
+    printf 'Daily timer   : systemd-tmpfiles-clean.timer %s\n' "$(systemctl is-active systemd-tmpfiles-clean.timer 2>/dev/null || echo unknown)"
+    if [[ -z "$f" ]]; then
+        printf 'Folders       : none managed yet (mykyos cleanup add <path>)\n'
+        return 0
+    fi
+    printf 'Managed folders:\n'
+    while IFS='|' read -r path age; do
+        [[ -n "$path" ]] || continue
+        if [[ -d "$path" ]]; then
+            size=$(du -sh -- "$path" 2>/dev/null | cut -f1)
+        else
+            size="missing"
+        fi
+        printf '  %-42s age=%-5s size=%s\n' "$path" "$age" "${size:-?}"
+    done < <(cleanup_entries)
+}
+
+cleanup_add_cmd() { # <path> [age]
+    local raw="${1:-}" age="${2:-}" path
+    [[ -n "$raw" ]] || { die "usage: mykyos cleanup add <path> [age]"; return 1; }
+    age="${age:-$(cleanup_settings_age)}"
+    cleanup_valid_age "$age" || { die "invalid age '$age' (use e.g. 7d, 30d, 2w)"; return 1; }
+    path=$(cleanup_resolve_path "$raw") || { die "path must be absolute or ~/relative: $raw"; return 1; }
+    if [[ ! -d "$path" ]]; then
+        local home
+        home=$(cleanup_user_home)
+        mkdir -p "$path" || { die "cannot create $path"; return 1; }
+        # new dirs under the user's home should belong to them, not root
+        if [[ "$path" == "$home"/* ]]; then
+            chown "$(stat -c '%u:%g' "$home" 2>/dev/null || echo 0:0)" "$path" 2>/dev/null || true
+        fi
+    fi
+    local -a entries=()
+    local e cur_age found=0
+    while IFS='|' read -r e cur_age; do
+        [[ -n "$e" ]] || continue
+        if [[ "$e" == "$path" ]]; then
+            entries+=("$path|$age")
+            found=1
+        else
+            entries+=("$e|$cur_age")
+        fi
+    done < <(cleanup_entries)
+    [[ $found -eq 1 ]] || entries+=("$path|$age")
+    cleanup_write_entries "$(cleanup_conf_path)" "${entries[@]}"
+    if [[ $found -eq 1 ]]; then ok "Age updated: $path -> $age"
+    else ok "Cleanup folder added: $path (age $age)"; fi
+}
+
+cleanup_add_downloads_cmd() { # [age]
+    cleanup_add_cmd "~/Downloads" "${1:-}"
+}
+
+cleanup_remove_cmd() { # <path>
+    local raw="${1:-}" path e age found=0
+    [[ -n "$raw" ]] || { die "usage: mykyos cleanup remove <path>"; return 1; }
+    path=$(cleanup_resolve_path "$raw") || { die "path must be absolute or ~/relative: $raw"; return 1; }
+    local -a entries=()
+    while IFS='|' read -r e age; do
+        [[ -n "$e" ]] || continue
+        if [[ "$e" == "$path" ]]; then found=1; else entries+=("$e|$age"); fi
+    done < <(cleanup_entries)
+    if [[ $found -eq 0 ]]; then
+        die "$path is not in the cleanup list"
+        return 1
+    fi
+    if [[ ${#entries[@]} -gt 0 ]]; then
+        cleanup_write_entries "$(cleanup_conf_path)" "${entries[@]}"
+    else
+        rm -f "$(cleanup_conf_path)"
+    fi
+    ok "Removed from cleanup: $path"
+}
+
+cleanup_set_age_cmd() { # <age>
+    local age="${1:-}" e a
+    cleanup_valid_age "$age" || { die "invalid age '$age' (use e.g. 7d, 30d, 2w)"; return 1; }
+    local -a entries=()
+    while IFS='|' read -r e a; do
+        [[ -n "$e" ]] || continue
+        entries+=("$e|$age")
+    done < <(cleanup_entries)
+    cleanup_write_settings "$age"
+    if [[ ${#entries[@]} -gt 0 ]]; then
+        cleanup_write_entries "$(cleanup_conf_path)" "${entries[@]}"
+    fi
+    ok "Default age set to $age (${#entries[@]} folder(s) updated)"
+}
+
+cleanup_run_cmd() { # [path...]
+    local f raw path
+    f=$(cleanup_conf_path)
+    [[ -r "$f" ]] || { die "no managed cleanup file found ($CLEANUP_CONF)"; return 1; }
+    if [[ $# -eq 0 ]]; then
+        systemd-tmpfiles --clean "$f"
+        ok "Cleanup run on every managed folder"
+    else
+        for raw in "$@"; do
+            path=$(cleanup_resolve_path "$raw") || { die "bad path: $raw"; return 1; }
+            systemd-tmpfiles --clean --prefix="$path" "$f"
+            ok "Cleanup run on $path"
+        done
+    fi
+}
+
+cleanup_disable_cmd() {
+    if [[ -e "$CLEANUP_DISABLED" ]]; then ok "Cleanup already disabled"; return 0; fi
+    if [[ -e "$CLEANUP_CONF" ]]; then
+        mv "$CLEANUP_CONF" "$CLEANUP_DISABLED"
+        ok "Cleanup disabled (stored as $(basename "$CLEANUP_DISABLED"))"
+    else
+        die "no managed cleanup file to disable"
+        return 1
+    fi
+}
+
+cleanup_enable_cmd() {
+    if [[ -e "$CLEANUP_CONF" ]]; then ok "Cleanup already enabled"; return 0; fi
+    if [[ -e "$CLEANUP_DISABLED" ]]; then
+        mv "$CLEANUP_DISABLED" "$CLEANUP_CONF"
+        ok "Cleanup enabled"
+    else
+        die "nothing to enable (no $CLEANUP_DISABLED) - add a folder first"
+        return 1
+    fi
+}
+
+# The first installer versions wrote two per-purpose tmpfiles (pacman cache /
+# user cache). Fold them into the single managed list.
+cleanup_import_legacy() {
+    [[ -e "$CLEANUP_CONF" || -e "$CLEANUP_DISABLED" ]] && return 0
+    local -a entries=()
+    local lf path age t
+    for lf in "$CLEANUP_TMPFILES_DIR/pacman-cache-age.conf" "$CLEANUP_TMPFILES_DIR/user-cache-age.conf"; do
+        [[ -r "$lf" ]] || continue
+        while read -r t path _ _ _ age _; do
+            [[ "$t" == "e" && -n "$path" && -n "$age" ]] || continue
+            entries+=("$path|$age")
+        done < <(grep -v '^[[:space:]]*#' "$lf" 2>/dev/null || true)
+    done
+    [[ ${#entries[@]} -gt 0 ]] || return 0
+    cleanup_write_entries "$CLEANUP_CONF" "${entries[@]}"
+    rm -f "$CLEANUP_TMPFILES_DIR/pacman-cache-age.conf" "$CLEANUP_TMPFILES_DIR/user-cache-age.conf"
+    ok "Imported legacy tmpfiles rules into $(basename "$CLEANUP_CONF")"
+}
+
+cleanup_menu() {
+    require_root cleanup menu
+    while true; do
+        tui_menu "MykyOS Cleanup" "$(cleanup_summary)" \
+            "run"     "Prune now (age-expired files in managed folders)" \
+            "age"     "Change the default age limit" \
+            "add"     "Add a folder to the cleanup" \
+            "dl"      "Add ~/Downloads to the cleanup" \
+            "remove"  "Remove a folder from the cleanup" \
+            "toggle"  "Enable / disable the managed cleanup" \
+            "status"  "Show detailed status" \
+            "back"    "Back" || return 0
+        case "$TUI_RESULT" in
+            back) return 0 ;;
+            status) tui_msg "Cleanup status" "$(cleanup_status)" ;;
+            run) cleanup_run_cmd && tui_msg "Cleanup" "Age-expired files were pruned." ;;
+            age)
+                tui_input "Cleanup age" "Default max age (e.g. 7d, 30d, 2w):" "$(cleanup_settings_age)" || continue
+                cleanup_set_age_cmd "$TUI_RESULT" || warn "age not changed"
+                ;;
+            add)
+                tui_input "Add folder" "Folder path (~/Downloads, /var/cache/...):" "" || continue
+                cleanup_add_cmd "$TUI_RESULT" || warn "nothing added"
+                ;;
+            dl) cleanup_add_downloads_cmd || warn "nothing added" ;;
+            remove)
+                local -a ritems=()
+                local path age
+                while IFS='|' read -r path age; do
+                    [[ -n "$path" ]] && ritems+=("$path" "$age")
+                done < <(cleanup_entries)
+                if [[ ${#ritems[@]} -eq 0 ]]; then
+                    tui_msg "Cleanup" "No managed folders."
+                    continue
+                fi
+                tui_menu "Remove folder" "Pick a folder to stop cleaning:" "${ritems[@]}" || continue
+                cleanup_remove_cmd "$TUI_RESULT" || true
+                ;;
+            toggle)
+                if [[ -e "$CLEANUP_CONF" ]]; then cleanup_disable_cmd || true
+                else cleanup_enable_cmd || true; fi
+                ;;
+        esac
+    done
+}
+
+cmd_cleanup() {
+    local sub="menu"
+    if [[ $# -gt 0 ]]; then sub="$1"; shift; fi
+    # one-time migration of the old per-file installer rules (root / writable dir)
+    if [[ -w "${CLEANUP_TMPFILES_DIR:-/nonexistent}" ]]; then cleanup_import_legacy || true; fi
+    case "$sub" in
+        menu)   cleanup_menu ;;
+        status) cleanup_status ;;
+        run)    require_root; cleanup_run_cmd "$@" ;;
+        set-age)
+            require_root
+            [[ $# -ge 1 ]] || { die "usage: mykyos cleanup set-age <age>"; return 1; }
+            cleanup_set_age_cmd "$1"
+            ;;
+        add)
+            require_root
+            [[ $# -ge 1 ]] || { die "usage: mykyos cleanup add <path> [age]"; return 1; }
+            cleanup_add_cmd "$1" "${2:-}"
+            ;;
+        add-downloads|downloads)
+            require_root
+            cleanup_add_downloads_cmd "${1:-}"
+            ;;
+        remove)
+            require_root
+            [[ $# -ge 1 ]] || { die "usage: mykyos cleanup remove <path>"; return 1; }
+            cleanup_remove_cmd "$1"
+            ;;
+        disable) require_root; cleanup_disable_cmd ;;
+        enable)  require_root; cleanup_enable_cmd ;;
+        -h|--help|help) cleanup_usage ;;
+        *) die "unknown cleanup action '$sub' (see: mykyos cleanup --help)" ;;
+    esac
+}
+
+# =============================================================================
 # Installer fetch/run (replaces the old 2-line git-clone stub)
 # =============================================================================
 installer_usage() {
@@ -672,6 +1007,8 @@ status_all() {
     echo
     logging_status
     echo
+    echo "Cleanup              : $(cleanup_summary)"
+    echo
     if [[ -d "./$INSTALLER_DIR_NAME/.git" ]]; then
         echo "Installer            : ./$INSTALLER_DIR_NAME (local checkout)"
     else
@@ -687,12 +1024,14 @@ main_menu() {
         tui_menu "MykyOS Helper" "TTY: $(keymap_current_tty) | X11: $(keymap_current_x11)\nLogging: $(logging_mode_summary)" \
             "keymap"  "Keymap (TTY + X11/SDDM)" \
             "logging" "Logging mode (RAM / silent / persistent / vacuum)" \
+            "cleanup" "Cache / Downloads age cleanup (tmpfiles)" \
             "status"  "Show full status" \
             "install" "Fetch and run mykyosinstaller" \
             "exit"    "Exit" || return 0
         case "$TUI_RESULT" in
             keymap)  cmd_keymap_menu ;;
             logging) cmd_logging_menu ;;
+            cleanup) cleanup_menu ;;
             status)  status_all; tui_msg "Status" "$(status_all)" ;;
             install) cmd_install run || warn "installer step failed" ;;
             exit|*)  return 0 ;;
@@ -710,6 +1049,7 @@ Commands:
   status        one-screen system state (keymap, logging, installer)
   keymap        keymap management      (mykyos keymap --help)
   logging       journal logging modes  (mykyos logging --help)
+  cleanup       cache / Downloads age cleanup, custom folders (mykyos cleanup --help)
   install       fetch and run mykyosinstaller
   version       print version
   help          this text
@@ -727,6 +1067,7 @@ dispatch_mykyos() {
         status)         status_all ;;
         keymap)         cmd_keymap "$@" ;;
         logging)        cmd_logging "$@" ;;
+        cleanup)        cmd_cleanup "$@" ;;
         install)        cmd_install "$@" ;;
         -V|--version|version) echo "mykyos $VERSION" ;;
         -h|--help|help) usage ;;
