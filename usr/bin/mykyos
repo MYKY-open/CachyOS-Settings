@@ -958,11 +958,11 @@ Usage: mykyos update [action]
   auto <frequency>    enable the autoupdate timer: off | daily | weekly |
                       monthly | any systemd OnCalendar expression
                       (e.g. "Mon *-*-* 04:00:00")
-  aur <user|off>      run `paru -Sua` as <user> during autoupdates (or off)
   (no action)         interactive update menu
 
-The timer runs: pacman -Syu --noconfirm, then AUR (if a user is set) and
-flatpak (if installed). Logs: journalctl -u mykyos-autoupdate.service
+The timer runs: pacman -Syu --noconfirm, then flatpak (if installed).
+AUR is deliberately not touched automatically - update AUR packages by hand
+(paru/yay) when you want them. Logs: journalctl -u mykyos-autoupdate.service
 EOF
 }
 
@@ -975,20 +975,11 @@ update_frequency() {
     printf '%s\n' "$f"
 }
 
-update_aur_user() {
-    local u=""
-    if [[ -r "$AUTOUPDATE_SETTINGS" ]]; then
-        u=$(sed -n 's/^AUR_USER=//p' "$AUTOUPDATE_SETTINGS" | tail -n1)
-    fi
-    printf '%s\n' "$u"
-}
-
-update_write_settings() { # <frequency> <aur_user>
+update_write_settings() { # <frequency>
     mkdir -p "$(dirname "$AUTOUPDATE_SETTINGS")"
     cat > "$AUTOUPDATE_SETTINGS" <<EOF
 # mykyos autoupdate settings (edit via: mykyos update)
 FREQUENCY=$1
-AUR_USER=$2
 EOF
 }
 
@@ -1006,20 +997,12 @@ update_write_units() { # <calendar-expression>
     cat > "$AUTOUPDATE_SCRIPT" <<'SCRIPT'
 #!/bin/sh
 # mykyos-autoupdate - created by `mykyos update auto`; do not edit by hand.
-CONF=/etc/mykyos/autoupdate.conf
-AUR_USER=""
-if [ -r "$CONF" ]; then
-    AUR_USER=$(sed -n 's/^AUR_USER=//p' "$CONF" 2>/dev/null | tail -n1)
-fi
+# Repo packages only + flatpak; AUR is intentionally never updated here.
 echo "== mykyos-autoupdate $(date -Is) =="
 rc=0
 if command -v pacman >/dev/null 2>&1; then
     echo "-- pacman -Syu --noconfirm"
     pacman -Syu --noconfirm || { echo "pacman -Syu failed ($?)"; rc=1; }
-fi
-if [ -n "${AUR_USER:-}" ] && command -v paru >/dev/null 2>&1; then
-    echo "-- paru -Sua --noconfirm (as $AUR_USER)"
-    runuser -u "$AUR_USER" -- paru -Sua --noconfirm || { echo "paru failed ($?)"; rc=1; }
 fi
 if command -v flatpak >/dev/null 2>&1; then
     echo "-- flatpak update -y --noninteractive"
@@ -1056,38 +1039,23 @@ EOF
 }
 
 update_set_frequency() {
-    local freq="${1:-}" cal aur
+    local freq="${1:-}" cal
     if [[ "$freq" == "off" ]]; then
         if [[ -e "$AUTOUPDATE_DIR/$AUTOUPDATE_TIMER_NAME" ]]; then
             systemctl disable --now "$AUTOUPDATE_TIMER_NAME" >/dev/null 2>&1 || true
             rm -f "$AUTOUPDATE_DIR/$AUTOUPDATE_TIMER_NAME" "$AUTOUPDATE_DIR/$AUTOUPDATE_SERVICE_NAME"
             systemctl daemon-reload >/dev/null 2>&1 || true
         fi
-        aur=$(update_aur_user)
-        update_write_settings off "$aur"
+        update_write_settings off
         ok "Autoupdate disabled"
         return 0
     fi
     cal=$(update_calendar_expr "$freq") || { die "invalid frequency '$freq' (use off|daily|weekly|monthly or an OnCalendar expression)"; return 1; }
-    aur=$(update_aur_user)
     update_write_units "$cal"
-    update_write_settings "$freq" "$aur"
+    update_write_settings "$freq"
     systemctl daemon-reload
     systemctl enable --now "$AUTOUPDATE_TIMER_NAME"
     ok "Autoupdate enabled: $freq (timer $AUTOUPDATE_TIMER_NAME)"
-}
-
-update_set_aur() {
-    local u="${1:-}" freq
-    if [[ "$u" == "off" ]]; then
-        u=""
-    elif [[ -n "$u" ]]; then
-        getent passwd "$u" >/dev/null 2>&1 || { die "no such user: $u"; return 1; }
-    fi
-    freq=$(update_frequency)
-    update_write_settings "$freq" "$u"
-    if [[ -n "$u" ]]; then ok "AUR updates (paru -Sua) will run as $u"
-    else ok "AUR updates disabled"; fi
 }
 
 update_pending_count() {
@@ -1103,9 +1071,8 @@ update_summary_line() {
 }
 
 update_status() {
-    local freq aur state next
+    local freq state next
     freq=$(update_frequency)
-    aur=$(update_aur_user)
     if [[ -e "$AUTOUPDATE_DIR/$AUTOUPDATE_TIMER_NAME" ]]; then
         state=$(systemctl is-enabled "$AUTOUPDATE_TIMER_NAME" 2>/dev/null | head -n1 || true)
         [[ -n "$state" ]] || state="unknown"
@@ -1115,7 +1082,7 @@ update_status() {
     next=$(systemctl show -p NextElapseUSecRealtime --value "$AUTOUPDATE_TIMER_NAME" 2>/dev/null | head -n1 || true)
     printf 'Autoupdate    : %s (timer: %s%s)\n' "$freq" "$state" "${next:+, next: $next}"
     printf 'Timer unit    : %s/%s\n' "$AUTOUPDATE_DIR" "$AUTOUPDATE_TIMER_NAME"
-    printf 'AUR updater   : %s\n' "${aur:-off}"
+    printf 'Updates       : pacman -Syu (+ flatpak if installed); AUR is manual only\n'
     printf 'Pending pkgs  : %s (from last sync)\n' "$(update_pending_count)"
 }
 
@@ -1138,7 +1105,6 @@ update_menu() {
             "status" "Show update status (pending, timer, next run)" \
             "now"    "Run a full system update now" \
             "freq"   "Set autoupdate frequency (off/daily/weekly/monthly/custom)" \
-            "aur"    "Set the user for AUR (paru) updates, or off" \
             "back"   "Back" || return 0
         case "$TUI_RESULT" in
             back) return 0 ;;
@@ -1158,11 +1124,6 @@ update_menu() {
                 fi
                 update_set_frequency "$f" || warn "frequency not changed"
                 ;;
-            aur)
-                tui_input "AUR updater user" "Username for paru updates (empty = off):" "$(update_aur_user)" || continue
-                if [[ -z "$TUI_RESULT" ]]; then update_set_aur off || warn "not changed"
-                else update_set_aur "$TUI_RESULT" || warn "not changed"; fi
-                ;;
         esac
     done
 }
@@ -1178,11 +1139,6 @@ cmd_update() {
             require_root
             [[ $# -ge 1 ]] || { die "usage: mykyos update auto <off|daily|weekly|monthly|CALENDAR>"; return 1; }
             update_set_frequency "$1"
-            ;;
-        aur)
-            require_root
-            [[ $# -ge 1 ]] || { die "usage: mykyos update aur <user|off>"; return 1; }
-            update_set_aur "$1"
             ;;
         -h|--help|help) update_usage ;;
         *) die "unknown update action '$sub' (see: mykyos update --help)" ;;
